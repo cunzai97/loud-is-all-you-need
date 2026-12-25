@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import uuid
+import hashlib
+from dictation_devices import candidates, free_mib, worker_environment
 import ctypes
 import fcntl
 import json
 import math
 import os
 import queue
-import re
 import select
 import signal
 import subprocess
@@ -18,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -27,7 +30,10 @@ from dictation_polish import (
     PrefsStore,
     append_history,
     apply_correction_rules,
-    apply_pinyin_hotwords,
+    normalize_dictation,
+    select_terms,
+    safe_polish,
+    echoes_terms,
     build_asr_context,
 )
 
@@ -39,7 +45,7 @@ DEFAULT_MODEL = Path("/media/pan/未来/LLM/qwen/Qwen3-ASR-1.7B-hf")
 SAMPLE_RATE = 16_000
 FRAME_MS = 20
 FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000
-SILENCE_SEGMENT_MS = 3_000
+SILENCE_SEGMENT_MS = 1_200
 MAX_SEGMENT_SECONDS = 25.0
 
 
@@ -84,6 +90,11 @@ X11.XSendEvent.argtypes = [
 ]
 X11.XSendEvent.restype = ctypes.c_int
 X11.XFlush.argtypes = [ctypes.c_void_p]
+X11.XGetInputFocus.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_ulong),
+    ctypes.POINTER(ctypes.c_int),
+]
 X11.XGrabKey.argtypes = [
     ctypes.c_void_p,
     ctypes.c_int,
@@ -241,49 +252,27 @@ class X11Controller:
         keysym = X11.XStringToKeysym(name)
         return int(X11.XKeysymToKeycode(self.display, keysym))
 
-    def paste(self, target: int | None, refocus: bool = True) -> bool:
-        if not target:
+    def focus(self):
+        window, mode = ctypes.c_ulong(), ctypes.c_int()
+        X11.XGetInputFocus(self.display, ctypes.byref(window), ctypes.byref(mode))
+        return window.value
+
+    def title(self, window):
+        if not window:
+            return ""
+        try:
+            return subprocess.check_output(
+                ["xprop", "-id", hex(window), "_NET_WM_NAME"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=0.25,
+            )[:512]
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            return ""
+
+    def paste(self, target: int | None) -> bool:
+        if not target or self.active_window() != target:
             return False
-        if refocus and self.active_window() != target:
-            root = X11.XDefaultRootWindow(self.display)
-            active_atom = X11.XInternAtom(self.display, b"_NET_ACTIVE_WINDOW", False)
-
-            class ClientData(ctypes.Union):
-                _fields_ = [
-                    ("bytes", ctypes.c_char * 20),
-                    ("shorts", ctypes.c_short * 10),
-                    ("longs", ctypes.c_long * 5),
-                ]
-
-            class ClientMessage(ctypes.Structure):
-                _fields_ = [
-                    ("type", ctypes.c_int),
-                    ("serial", ctypes.c_ulong),
-                    ("send_event", ctypes.c_int),
-                    ("display", ctypes.c_void_p),
-                    ("window", ctypes.c_ulong),
-                    ("message_type", ctypes.c_ulong),
-                    ("format", ctypes.c_int),
-                    ("data", ClientData),
-                ]
-
-            message = ClientMessage()
-            message.type = 33  # ClientMessage
-            message.display = self.display
-            message.window = target
-            message.message_type = active_atom
-            message.format = 32
-            message.data.longs[0] = 2  # source indication: pager/application
-            message.data.longs[1] = self.CURRENT_TIME
-            X11.XSendEvent(
-                self.display,
-                root,
-                False,
-                self.SUBSTRUCTURE_NOTIFY_MASK | self.SUBSTRUCTURE_REDIRECT_MASK,
-                ctypes.byref(message),
-            )
-            X11.XFlush(self.display)
-            time.sleep(0.14)
         # Shift+Insert is the common X11 text-paste binding shared by GTK, Qt,
         # browsers and terminal emulators. Ctrl+V is intentionally avoided:
         # terminals use it for quoted input and web terminals may interpret it
@@ -292,50 +281,42 @@ class X11Controller:
         insert = self._keycode(b"Insert")
         if not shift or not insert:
             return False
-        XTEST.XTestFakeKeyEvent(self.display, shift, True, 0)
-        XTEST.XTestFakeKeyEvent(self.display, insert, True, 0)
-        XTEST.XTestFakeKeyEvent(self.display, insert, False, 0)
-        XTEST.XTestFakeKeyEvent(self.display, shift, False, 0)
+        sent = [
+            XTEST.XTestFakeKeyEvent(self.display, key, down, 0)
+            for key, down in ((shift, True), (insert, True), (insert, False), (shift, False))
+        ]
         X11.XFlush(self.display)
-        return True
-
-    def undo(self) -> bool:
-        """Send Ctrl+Z to undo the immediately preceding paste in GUI apps."""
-        ctrl = self._keycode(b"Control_L")
-        key_z = self._keycode(b"z")
-        if not ctrl or not key_z:
-            return False
-        XTEST.XTestFakeKeyEvent(self.display, ctrl, True, 0)
-        XTEST.XTestFakeKeyEvent(self.display, key_z, True, 0)
-        XTEST.XTestFakeKeyEvent(self.display, key_z, False, 0)
-        XTEST.XTestFakeKeyEvent(self.display, ctrl, False, 0)
-        X11.XFlush(self.display)
-        return True
+        return all(sent)
 
 
-_TERMINAL_CLASS_RE = re.compile(
-    r"(gnome-terminal|konsole|xterm|alacritty|kitty|wezterm|terminator|tilix|"
-    r"xfce4-terminal|lxterminal|st-256color|urxvt|foot|rio|ghostty)",
-    re.IGNORECASE,
-)
-
-
-def _is_terminal_window(win_class: str) -> bool:
-    return bool(win_class and _TERMINAL_CLASS_RE.search(win_class))
+@dataclass
+class Session:
+    target: int | None
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    edited: threading.Event = field(default_factory=threading.Event)
+    watch_stop: threading.Event = field(default_factory=threading.Event)
+    context: str = ""
+    title: str = ""
+    focus: int = 0
+    draft: str = ""
 
 
 def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event) -> None:
-    """Cancel pending async LLM replacement if the user presses any key or mouse button."""
+    """Detect intervening input while waiting for the final transcript."""
     display = X11.XOpenDisplay(None)
     if not display:
         return
     try:
         root = X11.XDefaultRootWindow(display)
-        # Allow Shift+Insert release keys from our own paste to settle first.
-        if stop_event.wait(0.2):
-            return
+        # Ignore our own paste keys, including modifier releases from the stop chord.
+        ignore = [
+            X11.XKeysymToKeycode(display, X11.XStringToKeysym(k))
+            for k in (b"Shift_L", b"Insert", b"Control_L", b"Alt_L")
+        ]
         baseline = (ctypes.c_ubyte * 32)()
         X11.XQueryKeymap(display, baseline)
+        for key in ignore:
+            baseline[key >> 3] |= 1 << (key & 7)
         baseline_bytes = bytes(baseline)
         current = (ctypes.c_ubyte * 32)()
         ret_root = ctypes.c_ulong()
@@ -347,6 +328,8 @@ def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event
         mask = ctypes.c_uint()
         while not stop_event.is_set() and not cancel_event.is_set():
             X11.XQueryKeymap(display, current)
+            for key in ignore:
+                current[key >> 3] |= 1 << (key & 7)
             cur_bytes = bytes(current)
             # Trigger on any newly pressed key compared to baseline.
             if any((c & ~b) for c, b in zip(cur_bytes, baseline_bytes)):
@@ -385,9 +368,10 @@ class HotkeyListener:
         "super": [b"Super_L", b"Super_R"],
     }
 
-    def __init__(self, callback: Callable[[], None], spec: str = "ctrl+alt") -> None:
+    def __init__(self, callback: Callable[[], None], spec: str = "ctrl+alt", cancel=None) -> None:
         self.callback = callback
         self.spec = spec
+        self.cancel = cancel
         self.thread: threading.Thread | None = None
         self.running = threading.Event()
 
@@ -421,6 +405,8 @@ class HotkeyListener:
             return
         keys = (ctypes.c_ubyte * 32)()
         held = False
+        escaped = False
+        esc = X11.XKeysymToKeycode(display, X11.XStringToKeysym(b"Escape"))
 
         def down(codes: list[int]) -> bool:
             return any((keys[c >> 3] >> (c & 7)) & 1 for c in codes)
@@ -429,6 +415,10 @@ class HotkeyListener:
         try:
             while True:
                 X11.XQueryKeymap(display, keys)
+                if self.cancel and esc:
+                    if down([esc]) and not escaped:
+                        GLib.idle_add(self.cancel)
+                    escaped = down([esc])
                 if not held and all(down(g) for g in groups):
                     held = True
                     GLib.idle_add(self.callback)
@@ -442,12 +432,14 @@ class HotkeyListener:
 class SpeechSegmenter:
     """Cut continuous speech into segments on long silence or max duration."""
 
-    def __init__(self, silence_ms: int = SILENCE_SEGMENT_MS, max_seconds: float = MAX_SEGMENT_SECONDS) -> None:
+    def __init__(
+        self, silence_ms: int = SILENCE_SEGMENT_MS, max_seconds: float = MAX_SEGMENT_SECONDS
+    ) -> None:
         self.silence_limit_ms = silence_ms
         self.max_bytes = int(max_seconds * SAMPLE_RATE * 2)
         self.min_bytes = int(0.15 * SAMPLE_RATE * 2)
-        self.pre_roll: deque[bytes] = deque(maxlen=80)
-        self.pre_roll_voice: deque[bool] = deque(maxlen=80)
+        self.pre_roll: deque[bytes] = deque(maxlen=40)
+        self.pre_roll_voice: deque[bool] = deque(maxlen=40)
         self.recent: deque[bool] = deque(maxlen=5)
         self.reset()
 
@@ -457,13 +449,6 @@ class SpeechSegmenter:
         self.silence_ms = 0
         self.pre_roll.clear()
         self.pre_roll_voice.clear()
-        self.recent.clear()
-
-    def _after_cut(self) -> None:
-        # Keep pre_roll rolling across cuts so speech right at the boundary is never dropped.
-        self.frames = bytearray()
-        self.in_voice = False
-        self.silence_ms = 0
         self.recent.clear()
 
     def feed(self, chunk: bytes, voice: bool) -> bytes | None:
@@ -479,23 +464,22 @@ class SpeechSegmenter:
         self.frames.extend(chunk)
         self.silence_ms = 0 if voice else self.silence_ms + FRAME_MS
         if self.silence_ms >= self.silence_limit_ms or len(self.frames) >= self.max_bytes:
-            pcm = self._emit(trim_keep_ms=self.silence_limit_ms)
-            timed_cut = self.silence_ms >= self.silence_limit_ms
-            self._after_cut()
-            if not timed_cut:
-                self.pre_roll.clear()
-                self.pre_roll_voice.clear()
+            pcm = self._emit(trim_keep_ms=240)
+            # Never feed an already committed frame into the next segment.
+            self.reset()
             return pcm
         return None
 
     def _emit(self, trim_keep_ms: int = 0, final: bool = False) -> bytes:
-        if self.in_voice and len(self.frames) >= self.min_bytes:
+        if self.in_voice and (len(self.frames) >= self.min_bytes or final):
             pcm = bytes(self.frames)
             if self.silence_ms > trim_keep_ms:
-                trim = min(len(pcm) // 2 * 2, int((self.silence_ms - trim_keep_ms) / 1000 * SAMPLE_RATE * 2))
+                trim = min(
+                    len(pcm) // 2 * 2, int((self.silence_ms - trim_keep_ms) / 1000 * SAMPLE_RATE * 2)
+                )
                 pcm = pcm[: len(pcm) - trim]
             return pcm
-        min_voice = 1 if final else 2
+        min_voice = 3
         if not self.in_voice and sum(self.pre_roll_voice) >= min_voice:
             voices = list(self.pre_roll_voice)
             first_voice = next((i for i, v in enumerate(voices) if v), None)
@@ -507,7 +491,7 @@ class SpeechSegmenter:
         return b""
 
     def flush(self, final: bool = False) -> bytes:
-        pcm = self._emit(trim_keep_ms=800 if not final else self.silence_limit_ms, final=final)
+        pcm = self._emit(trim_keep_ms=320, final=final)
         self.reset()
         return pcm
 
@@ -519,7 +503,8 @@ class AudioRecorder:
     def __init__(self, out_queue: queue.Queue, silence_ms: int = SILENCE_SEGMENT_MS) -> None:
         self.silence_ms = silence_ms
         self.out_queue = out_queue
-        self.target_window: int | None = None
+        self.target_window: Session | None = None
+        self.cut_id = 0
         self.process: subprocess.Popen[bytes] | None = None
         self.thread: threading.Thread | None = None
         self.stop_event = threading.Event()
@@ -566,7 +551,7 @@ class AudioRecorder:
             self.thread.start()
             print("[dictation] 常驻麦克风预收音已启动（仅内存保留最近 1.5 秒）", flush=True)
 
-    def start(self, target_window: int | None = None) -> None:
+    def start(self, target_window: Session | None = None) -> None:
         with self._lock:
             if self._capturing:
                 return
@@ -577,7 +562,8 @@ class AudioRecorder:
             self.segmenter.reset()
             seed = [(chunk, voice) for seq, chunk, voice in self._ring if seq > self._session_end_seq]
             for chunk, voice in seed[-self.SEED_FRAMES :]:
-                self.segmenter.feed(chunk, voice)
+                self.segmenter.pre_roll.append(chunk)
+                self.segmenter.pre_roll_voice.append(False)
             self.voice_started = False
             self._capturing = True
 
@@ -588,7 +574,7 @@ class AudioRecorder:
             vad = webrtcvad.Vad(2)
         except ImportError:
             vad = None
-        noise_rms = 0.006
+        noise_rms = 0.003
         stdout = process.stdout
         if stdout is None:
             return
@@ -614,18 +600,18 @@ class AudioRecorder:
                 samples = np.frombuffer(chunk, dtype="<i2").astype(np.float32) / 32768.0
                 rms = float(np.sqrt(np.mean(samples * samples) + 1e-12))
                 vad_voice = bool(vad and vad.is_speech(chunk, SAMPLE_RATE))
-                energetic = rms >= max(0.009, noise_rms * 2.1)
-                voice = (vad_voice and energetic or rms >= max(0.016, noise_rms * 2.6)) if vad else energetic
+                energetic = rms >= max(0.0045, noise_rms * 1.8)
+                voice = (
+                    (vad_voice and energetic or rms >= max(0.016, noise_rms * 2.6)) if vad else energetic
+                )
                 if not voice:
-                    noise_rms = noise_rms * 0.985 + rms * 0.015
+                    noise_rms = noise_rms * 0.985 + min(rms, 0.015) * 0.015
                 self._handle_frame(chunk, voice, min(1.0, rms / 0.11))
         with self._lock:
             if self.process is process and not self._closed:
                 print("[dictation] 警告：常驻麦克风流意外断开，下次按键时将自动重建", flush=True)
 
     def _handle_frame(self, chunk: bytes, voice: bool, level: float) -> None:
-        out_target = None
-        segment = None
         with self._lock:
             self.level = level
             self._seq += 1
@@ -634,9 +620,14 @@ class AudioRecorder:
                 segment = self.segmenter.feed(chunk, voice)
                 if segment:
                     self.voice_started = True
-                    out_target = self.target_window
-        if segment:
-            self.out_queue.put((segment, out_target))
+                    self.cut_id += 1
+                    self.out_queue.put((segment, self.target_window))
+
+    def preview(self):
+        with self._lock:
+            if self._capturing and self.segmenter.in_voice and self.segmenter.silence_ms < 300:
+                return self.cut_id, bytes(self.segmenter.frames)
+        return self.cut_id, b""
 
     def stop_session(self, discard: bool = False) -> None:
         with self._lock:
@@ -647,9 +638,9 @@ class AudioRecorder:
             self._capturing = False
             tail = b"" if discard else self.segmenter.flush(final=True)
             self.segmenter.reset()
-            target = self.target_window
-        if tail:
-            self.out_queue.put((tail, target))
+            self.cut_id += 1
+            if tail:
+                self.out_queue.put((tail, self.target_window))
 
     def stop(self, discard: bool = False) -> None:
         self.stop_session(discard=discard)
@@ -683,10 +674,14 @@ class AudioRecorder:
 
 
 class ASRClient:
-    def __init__(self, model_path: Path, port: int, device: str = "cuda") -> None:
+    def __init__(self, model_path: Path, port: int, device: str = "auto") -> None:
         self.model_path = model_path.expanduser().resolve()
         self.port = port
         self._preferred_device = device
+        self.instance = uuid.uuid4().hex
+        self._closed = False
+        self._failed: set[str] = set()
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.device = device
         self.base_url = f"http://127.0.0.1:{port}"
         self.process: subprocess.Popen[bytes] | None = None
@@ -708,7 +703,7 @@ class ASRClient:
             f"{self.base_url}{route}", data=body, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -730,25 +725,12 @@ class ASRClient:
         logs = ROOT_DIR / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         self.log_file = (logs / "dictation-asr.log").open("ab", buffering=0)
-        environment = os.environ.copy()
-        environment.update(
-            {
-                "ASR_MODEL": str(self.model_path),
-                "ASR_SERVICE_PORT": str(self.port),
-                "CUDA_VISIBLE_DEVICES": (
-                    environment.get("DICTATION_CUDA_VISIBLE_DEVICES", "0")
-                    if self.device == "cuda"
-                    else ""
-                ),
-                "TRANSFORMERS_OFFLINE": "1",
-                "HF_HUB_OFFLINE": "1",
-                "OMP_NUM_THREADS": environment.get("DICTATION_CPU_THREADS", "8"),
-                "MKL_NUM_THREADS": environment.get("DICTATION_CPU_THREADS", "8"),
-            }
-        )
+        environment = worker_environment(self.device, self.model_path, self.port, self.instance)
         python = ROOT_DIR / ".venv-asr-hf" / "bin" / "python"
         if not python.is_file():
             raise RuntimeError("缺少 .venv-asr-hf，请先安装项目的 ASR 运行环境")
+        if self._closed:
+            raise RuntimeError("听写已退出")
         self.process = subprocess.Popen(
             [
                 str(python),
@@ -771,29 +753,81 @@ class ASRClient:
             start_new_session=True,
         )
 
-    def ensure_ready(self) -> dict:
-        health = self.health()
-        if health is None:
-            self._start_worker()
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                if self.process and self.process.poll() is not None:
-                    raise RuntimeError("ASR worker 启动失败，请查看 logs/dictation-asr.log")
-                health = self.health()
-                if health:
-                    break
-                time.sleep(0.25)
-            else:
-                raise RuntimeError("ASR worker 启动超时")
-        if health.get("loaded") and health.get("device") == self.device:
+    def _owned(self, info):
+        return bool(
+            self.process
+            and self.process.poll() is None
+            and info
+            and info.get("instance") == self.instance
+            and info.get("pid") == self.process.pid
+        )
+
+    def _matches(self, info):
+        return (
+            self._owned(info)
+            and info.get("loaded")
+            and info.get("backend") == self.device
+            and info.get("model") == str(self.model_path)
+        )
+
+    def ensure_ready(self, *, new_session=False) -> dict:
+        if self._closed:
+            raise RuntimeError("听写已退出")
+        if new_session:
+            self._failed.clear()
+        health = self.health() if self.process else None
+        resident = self.device if self._matches(health) else None
+        if resident and not new_session:
             return health
-        try:
-            return self._load(self.device)
-        except RuntimeError:
-            if self.device == "cpu":
-                raise
-            self.device = "cpu"
-            return self._load("cpu")
+        free = free_mib() if self._preferred_device == "auto" else {}
+        options = candidates(self._preferred_device, free, resident)
+        print(f"[dictation] 可用 MiB {free}，候选 {options}", flush=True)
+        for device in options:
+            if self._closed:
+                break
+            if device in self._failed and device != "cpu":
+                continue
+            if device == resident and self._matches(health):
+                return health
+            self.shutdown()
+            self.device = device
+            try:
+                self._start_worker()
+                limit = time.monotonic() + 45
+                while time.monotonic() < limit and not self._closed:
+                    if self.process is None or self.process.poll() is not None:
+                        raise RuntimeError("ASR 启动失败，请检查端口和日志")
+                    health = self.health()
+                    if health:
+                        if not self._owned(health):
+                            raise RuntimeError(f"端口 {self.port} 已被其他服务使用，拒绝接管")
+                        break
+                    time.sleep(0.15)
+                else:
+                    raise RuntimeError("ASR 启动超时或取消")
+                if health.get("backend") != device:
+                    raise RuntimeError(f"后端不匹配 {health.get('backend')}")
+                if (
+                    self._preferred_device == "auto"
+                    and device != "cpu"
+                    and device not in candidates("auto", free_mib())
+                ):
+                    raise RuntimeError("加载前显存余量发生变化")
+                loaded = self._load("cpu" if device == "cpu" else "cuda")
+                if not self._matches(loaded):
+                    raise RuntimeError("模型或设备校验失败")
+                print(
+                    f"[dictation] ASR READY {device} {loaded.get('gpu_name', '')} pid={loaded['pid']}",
+                    flush=True,
+                )
+                return loaded
+            except Exception as exc:
+                self.shutdown()
+                self._failed.add(device)
+                if device == "cpu" or "拒绝接管" in str(exc):
+                    raise
+                print(f"[dictation] {device} 不可用，尝试下一设备：{exc}", flush=True)
+        raise RuntimeError("听写服务已关闭")
 
     def _load(self, device: str) -> dict:
         payload = json.dumps(
@@ -802,9 +836,20 @@ class ASRClient:
         return self._request("POST", "/load", payload, "application/json", timeout=600)
 
     def transcribe(self, pcm16: bytes, context_text: str = "") -> str:
-        self.ensure_ready()
+        while True:
+            self.ensure_ready()
+            try:
+                return self._decode(pcm16, context_text)
+            except (RuntimeError, OSError) as exc:
+                if self.device == "cpu" or self._closed:
+                    raise
+                self._failed.add(self.device)
+                print(f"[dictation] {self.device} 转写异常，保留音频重试：{exc}", flush=True)
+                self.shutdown()
+
+    def _decode(self, pcm16: bytes, context_text: str, preview=False) -> str:
         audio = np.frombuffer(pcm16, dtype="<i2").astype("<f4") / 32768.0
-        extra = {}
+        extra = {"X-ASR-Preview": "1"} if preview else {}
         if context_text:
             extra["X-ASR-Context"] = urllib.parse.quote(context_text[-380:])
         result = self._request(
@@ -817,32 +862,23 @@ class ASRClient:
         )
         return str(result.get("text", "")).strip()
 
-    def unload_model(self) -> bool:
-        health = self.health()
-        if health is None or not health.get("loaded"):
-            return True
-        try:
-            self._request("POST", "/unload", b"{}", "application/json", timeout=30)
-        except Exception as exc:
-            print(f"[dictation] ASR /unload 请求失败：{exc}", file=sys.stderr, flush=True)
-        health = self.health()
-        return bool(health and not health.get("loaded"))
-
     def shutdown(self) -> None:
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
+        process, self.process = self.process, None
+        if process and process.poll() is None:
+            process.terminate()
             try:
-                self.process.wait(timeout=5)
+                process.wait(timeout=4)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-        self.process = None
+                process.kill()
+                process.wait(timeout=3)
         if self.log_file:
-            try:
-                self.log_file.close()
-            except Exception:
-                pass
+            self.log_file.close()
             self.log_file = None
         self.device = self._preferred_device
+
+    def close(self):
+        self._closed = True
+        self.shutdown()
 
 
 class Bubble(Gtk.Window):
@@ -860,7 +896,7 @@ class Bubble(Gtk.Window):
     TOOLTIPS = {
         "idle": "语音输入已就绪 · 按 Ctrl+Alt 或点一下悬浮球开始说话",
         "warming": "正在将 ASR 加载到显卡…",
-        "listening": "正在聆听 · 静音3秒自动成段输入 · 再按 Ctrl+Alt 结束",
+        "listening": "正在聆听 · 停顿自动成段输入 · 再按 Ctrl+Alt 结束 · Esc 取消",
         "processing": "正在识别剩余片段…",
         "success": "文字已输入",
         "error": "发生错误 · 右键查看",
@@ -1065,6 +1101,7 @@ class StatusBanner(Gtk.Window):
         self.controller = controller
         self.mode = "listening"
         self.count = 0
+        self.preview = ""
         self.phase = 0.0
         self._last_pos: tuple[int, int] = (-1000, -1000)
         self.set_decorated(False)
@@ -1116,15 +1153,17 @@ class StatusBanner(Gtk.Window):
             self.hide()
 
     def _label_text(self) -> str:
+        if self.preview and self.mode in ("listening", "processing", "error"):
+            return self.preview
         if self.mode == "listening":
             if self.count > 0:
-                return f"正在语音输入 · 已自动输入 {self.count} 段 · 再按 Ctrl+Alt 结束"
+                return f"正在语音输入 · 已发送 {self.count} 段 · 再按 Ctrl+Alt 结束"
             return "正在语音输入 · 再按 Ctrl+Alt 结束"
         if self.mode == "processing":
             return "正在识别剩余片段 · 马上结束…"
         if self.mode == "done":
             if self.count > 0:
-                return f"语音输入结束 · 本次共输入 {self.count} 段"
+                return f"语音输入结束 · 已发送粘贴 {self.count} 段"
             return "语音输入已结束"
         return "语音输入状态异常"
 
@@ -1171,7 +1210,6 @@ class StatusBanner(Gtk.Window):
         return True
 
     def _draw(self, _widget, context) -> bool:
-        import cairo
 
         width, height = self.get_size()
         context.set_operator(1)  # cairo.OPERATOR_SOURCE
@@ -1245,10 +1283,10 @@ class DictationApplication:
         self.hotkey_label = hotkey.upper().replace("CTRL", "Ctrl").replace("ALT", "Alt")
         self.x11 = X11Controller()
         self.asr = ASRClient(model_path, port, device)
-        self.segments: queue.Queue[tuple[bytes, int | None]] = queue.Queue()
+        self.segments: queue.Queue[tuple[bytes, Session]] = queue.Queue()
         self.recorder = AudioRecorder(self.segments, silence_ms)
         self.bubble = Bubble(self)
-        self.hotkey = HotkeyListener(self._on_hotkey, hotkey)
+        self.hotkey = HotkeyListener(self._on_hotkey, hotkey, self.cancel_recording)
         self.target_window: int | None = None
         self.last_text = ""
         self.asr_ready = False
@@ -1259,23 +1297,31 @@ class DictationApplication:
         self.delivered_count = 0
         self.error_count = 0
         self.asr_lock = threading.Lock()
-        self._polish_gen = 0
-        self._active_polish_cancel: threading.Event | None = None
+        self.session = Session(None)
+        self._clip_restore = {}
+        self.pending_text = ""
+        self._preview_inflight = False
+        self._preview_key = None
+        self._polish_slots = threading.BoundedSemaphore(2)
         self._stop_lock = threading.RLock()
         self._pending_stop_gen = 0
         self._pending_stop_active = False
-        self._thought_context: list[str] = []
-        self._last_thought_ts = 0.0
+        GLib.timeout_add(600, self._maybe_preview)
         self.banner = StatusBanner(self)
         GLib.timeout_add(350, self.banner._follow)
 
     def start(self) -> None:
+        files = ["dictation.py", "dictation_devices.py", "dictation_polish.py", "workers/asr_hf.py"]
+        build = hashlib.sha256(b"".join((ROOT_DIR / f).read_bytes() for f in files)).hexdigest()[:12]
+        print(f"[dictation] build={build} pid={os.getpid()} mode={self.asr.device}", flush=True)
         self.bubble.show_all()
         self.hotkey.start()
         try:
             self.recorder.ensure_running()
         except Exception as exc:
-            print(f"[dictation] 常驻麦克风预启动失败（按键时会重试）：{exc}", file=sys.stderr, flush=True)
+            print(
+                f"[dictation] 常驻麦克风预启动失败（按键时会重试）：{exc}", file=sys.stderr, flush=True
+            )
         threading.Thread(target=self._transcribe_loop, name="dictation-asr-loop", daemon=True).start()
         self.bubble.set_state(
             "idle",
@@ -1286,13 +1332,14 @@ class DictationApplication:
 
     def _warm_asr(self) -> None:
         with self.asr_lock:
-            if self.closed or self.asr_ready:
+            if self.closed:
                 self._asr_warming = False
                 return
             try:
-                self.asr.ensure_ready()
+                self.asr.ensure_ready(new_session=True)
             except Exception as exc:
                 self._asr_warming = False
+                self.asr_ready = False
                 GLib.idle_add(self._set_error, f"ASR 加载失败：{exc}")
                 return
             self.asr_ready = True
@@ -1338,22 +1385,10 @@ class DictationApplication:
             ):
                 return
             if self.asr_ready or self.asr.process is not None:
-                if self.asr.unload_model():
-                    self.asr_ready = False
-                    print(
-                        f"[dictation] ASR 闲置超过 {self.asr_idle_seconds}s，已卸载模型真正释放显存（进程保留，按需重载）",
-                        flush=True,
-                    )
-                    GLib.idle_add(
-                        self._set_tooltip_safe,
-                        f"语音输入已就绪（ASR 闲置 {self.asr_idle_seconds}s 已休眠释放显存）· 按 Ctrl+Alt 按需唤醒",
-                    )
-                else:
-                    print(
-                        "[dictation] ASR 闲置休眠未确认卸载成功，保持 loaded 状态以免误报",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                self.asr.shutdown()
+                self.asr_ready = False
+                print(f"[dictation] 闲置 {self.asr_idle_seconds}s，ASR 专用进程已退出", flush=True)
+                GLib.idle_add(self._set_tooltip_safe, f"已休眠 · 按 {self.hotkey_label} 唤醒")
         finally:
             self.asr_lock.release()
 
@@ -1384,24 +1419,28 @@ class DictationApplication:
                 self._pending_stop_active = False
                 self._pending_stop_gen += 1
                 self.recorder.stop_session()
-        self._cancel_pending_polish()
+        self.session.watch_stop.set()
         self.last_asr_activity = time.monotonic()
         self.delivered_count = 0
         self.error_count = 0
         self.target_window = self.x11.active_window()
+        self.session = Session(self.target_window, focus=self.x11.focus())
+        self._preview_key = None
+        self.banner.preview = ""
         self.session_active = True
         try:
-            self.recorder.start(self.target_window)
+            self.recorder.start(self.session)
         except Exception as exc:
             self.session_active = False
             self._set_error(f"无法打开麦克风：{exc}")
             return
-        if not self.asr_ready and not self._asr_warming:
+        if not self._asr_warming:
             self._asr_warming = True
-            self.bubble.set_state("listening", "正在边录音边按需唤醒 ASR…")
+            self.bubble.set_state("listening", "已开始录音，正在检查可用设备…")
             threading.Thread(target=self._warm_asr, name="dictation-asr-wakeup", daemon=True).start()
         else:
             self.bubble.set_state("listening")
+        self.session.title = self.x11.title(self.target_window)
         self.banner.show_status("listening", 0)
         self._prewarm_llm_in_background()
         if self.prefs.get().get("play_start_sound", False):
@@ -1436,12 +1475,14 @@ class DictationApplication:
             had_pending_stop = self._pending_stop_active
             self._pending_stop_gen += 1
             self._pending_stop_active = False
-            if not self.session_active and not had_pending_stop:
+            if not self.session_active and not had_pending_stop and not self.segments.unfinished_tasks:
                 return
             self.session_active = False
+            self.session.cancelled.set()
+            self.session.watch_stop.set()
             self.recorder.stop_session(discard=True)
         self.banner.hide_banner()
-        self.bubble.set_state("idle" if self.asr_ready else "warming")
+        self.bubble.set_state("idle", "已取消剩余听写")
 
     def stop_recording(self, drain_ms: int = 250) -> None:
         with self._stop_lock:
@@ -1451,6 +1492,12 @@ class DictationApplication:
             self._pending_stop_gen += 1
             gen = self._pending_stop_gen
             self._pending_stop_active = True
+        threading.Thread(
+            target=_watch_user_input,
+            args=(self.session.edited, self.session.watch_stop),
+            name="dictation-watch",
+            daemon=True,
+        ).start()
         self.bubble.set_state("processing", "正在收尾收音…")
         self.banner.show_status("processing")
         threading.Thread(
@@ -1468,251 +1515,231 @@ class DictationApplication:
                 return
             self._pending_stop_active = False
             self.recorder.stop_session()
+            session = self.session
         self._play_sound("end.wav")
         if self.segments.unfinished_tasks > 0 and not self.session_active:
             GLib.idle_add(self._set_processing_ui_safe)
-        threading.Thread(target=self._wait_drain, name="dictation-drain-wait", daemon=True).start()
+        threading.Thread(
+            target=self._wait_drain, args=(session,), name="dictation-drain-wait", daemon=True
+        ).start()
 
     def _set_processing_ui_safe(self) -> bool:
-        if not self.session_active and not self.closed:
+        if not self.session_active and not self.closed and not self.session.cancelled.is_set():
             self.bubble.set_state("processing")
             self.banner.show_status("processing")
         return False
 
-    def _wait_drain(self) -> None:
+    def _wait_drain(self, session):
         self.segments.join()
-        GLib.idle_add(self._on_session_finished)
+        session.watch_stop.set()
+        GLib.idle_add(self._on_session_finished, session)
 
-    def _on_session_finished(self) -> bool:
-        if self.session_active or self.closed:
+    def _on_session_finished(self, session):
+        if (
+            self.session_active
+            or self.closed
+            or session is not self.session
+            or session.cancelled.is_set()
+        ):
             return False
-        if self.error_count > 0 and self.delivered_count == 0:
+        self.banner.preview = ""
+        if session.draft or self.error_count:
+            msg = "未自动输入 · 右键复制待取回文字" if session.draft else "部分识别失败，请重试"
+            self.banner.preview = msg
             self.banner.show_status("error")
-            self.bubble.set_state("error", "识别失败，请查看日志或重试")
-            GLib.timeout_add(2200, self._finish_banner_and_idle)
+            self.bubble.set_state("error", msg)
+        else:
+            self.banner.show_status("done", self.delivered_count)
+            self.bubble.set_state("success", f"本次已发送 {self.delivered_count} 段")
+        GLib.timeout_add(2200, self._finish_banner_and_idle, session)
+        return False
+
+    def _finish_banner_and_idle(self, session):
+        if session is self.session and not self.session_active:
+            self.banner.hide_banner()
+            self._return_to_ready()
+        return False
+
+    def _preview(self, session, text, cut=None):
+        if session is not self.session or session.cancelled.is_set() or self.closed:
             return False
-        self.banner.show_status("done", self.delivered_count)
-        self.bubble.set_state("success", f"本次输入 {self.delivered_count} 段")
-        GLib.timeout_add(1700, self._finish_banner_and_idle)
+        if cut is not None and (not self.session_active or cut != self.recorder.cut_id):
+            return False
+        self.banner.preview = " · ".join(("听写预览", text.replace("\n", " ")[-36:])) if text else ""
+        self.banner.area.queue_draw()
         return False
 
-    def _finish_banner_and_idle(self) -> bool:
-        self.banner.hide_banner()
-        self._return_to_ready()
-        return False
+    def _maybe_preview(self):
+        if self.closed:
+            return False
+        if (
+            self.session_active
+            and self.asr_ready
+            and not self._asr_warming
+            and not self._preview_inflight
+            and self.asr.device in ("cuda", "rocm")
+            and not self.segments.unfinished_tasks
+            and self.prefs.get().get("live_preview", True)
+        ):
+            cut, pcm = self.recorder.preview()
+            key = (cut, len(pcm) // (4 * SAMPLE_RATE * 2))
+            if key[1] and key != self._preview_key:
+                self._preview_key = key
+                self._preview_inflight = True
+                threading.Thread(
+                    target=self._decode_preview,
+                    args=(self.session, cut, pcm[-8 * SAMPLE_RATE * 2 :]),
+                    name="dictation-preview",
+                    daemon=True,
+                ).start()
+        return True
 
-    def _cancel_pending_polish(self) -> None:
-        self._polish_gen += 1
-        if self._active_polish_cancel is not None:
-            self._active_polish_cancel.set()
-            self._active_polish_cancel = None
+    def _decode_preview(self, session, cut, pcm):
+        try:
+            if not self.asr_lock.acquire(blocking=False):
+                return
+            try:
+                if (
+                    session is not self.session
+                    or not self.session_active
+                    or self.segments.unfinished_tasks
+                ):
+                    return
+                # Speculative display only. No model reload, network polishing or history.
+                text = self.asr._decode(pcm, "", preview=True)
+                GLib.idle_add(self._preview, session, normalize_dictation(text), cut)
+            finally:
+                self.asr_lock.release()
+        except Exception as exc:
+            print(f"[dictation] 跳过临时预览：{exc}", file=sys.stderr)
+        finally:
+            self._preview_inflight = False
 
-    def _transcribe_loop(self) -> None:
+    def _polish_once(self, session, text, cfg, terms, win_class):
+        if not cfg.get("enabled") or not text:
+            return text, "off", 0
+        try:
+            limit = min(5.0, max(0.0, float(cfg.get("wait_ms", 1600)) / 1000))
+        except (ValueError, TypeError):
+            limit = 1.6
+        if not limit or not self._polish_slots.acquire(blocking=False):
+            return text, "skipped", 0
+        started = time.monotonic()
+        result = queue.Queue(maxsize=1)
+        context = session.context
+
+        def run():
+            try:
+                result.put(
+                    self.polisher.polish(text, cfg, terms, app_context=win_class, context_text=context)
+                )
+            except Exception as exc:
+                result.put((text, type(exc).__name__))
+            finally:
+                self._polish_slots.release()
+
+        threading.Thread(target=run, name="dictation-polish", daemon=True).start()
+        try:
+            final, status = result.get(timeout=limit)
+        except queue.Empty:
+            final, status = text, "timeout"
+        if status != "ok" or not safe_polish(text, final):
+            if status == "ok":
+                status = "guarded"
+            final = text
+        return final, status, int((time.monotonic() - started) * 1000)
+
+    def _transcribe_loop(self):
         while not self.closed:
             try:
-                pcm, target_window = self.segments.get(timeout=0.3)
+                pcm, session = self.segments.get(timeout=0.3)
             except queue.Empty:
                 continue
             try:
+                if session.cancelled.is_set():
+                    continue
                 prefs = self.prefs.get()
-                hotwords = prefs.get("hotwords", [])
-                rules = prefs.get("correction_rules", [])
-                llm_cfg = dict(prefs.get("llm_polish", {}))
-                win_class = self.x11.window_class(target_window)
-                now_ts = time.monotonic()
-                if now_ts - self._last_thought_ts > 30.0:
-                    self._thought_context.clear()
-                prior_context = "\n".join(self._thought_context)[-600:]
+                win = self.x11.window_class(session.target)
+                terms = select_terms(prefs, win, session.context, session.title)
+                # Short hints for recognition. The full dictionary is only used by the text polisher.
+                hints = terms[:6]
+                ctx = build_asr_context(hints, session.context[-120:])
                 with self.asr_lock:
-                    self.last_asr_activity = time.monotonic()
-                    ctx = build_asr_context(hotwords, prior_context)
-                    raw_text = self.asr.transcribe(pcm, context_text=ctx).strip()
+                    if session.cancelled.is_set() or self.closed:
+                        continue
+                    start = time.monotonic()
+                    raw = self.asr.transcribe(pcm, context_text=ctx).strip()
+                    if echoes_terms(raw, hints, session.context):
+                        raw = self.asr.transcribe(pcm).strip()
+                        if echoes_terms(raw, hints):
+                            raise ValueError("识别结果疑似复述词典")
                     self.asr_ready = True
                     self.last_asr_activity = time.monotonic()
-                after_rules = apply_correction_rules(raw_text, rules)
-                after_rules = apply_pinyin_hotwords(after_rules, hotwords)
-                self._last_thought_ts = time.monotonic()
-                if after_rules:
-                    self._thought_context.append(after_rules)
-                    while self._thought_context and sum(len(s) for s in self._thought_context) > 900:
-                        self._thought_context.pop(0)
-                if raw_text != after_rules:
-                    print(f"[dictation] 规则纠错: {raw_text} -> {after_rules}", flush=True)
+                    asr_ms = int((self.last_asr_activity - start) * 1000)
+                if not raw or session.cancelled.is_set():
+                    if not raw and session is self.session:
+                        self.error_count += 1
+                    continue
+                local = normalize_dictation(
+                    apply_correction_rules(raw, prefs.get("correction_rules", []))
+                )
+                if not local:
+                    continue
+                GLib.idle_add(self._preview, session, local)
+                final, status, ms = self._polish_once(session, local, prefs["llm_polish"], terms, win)
+                session.context = (session.context + "\n" + final)[-600:]
+                done = threading.Event()
+                delivery = {}
+                GLib.idle_add(self._deliver_segment, session, final, delivery, done)
+                while not self.closed and not done.wait(0.2):
+                    pass
+                state = delivery.get("state", "cancelled")
+                append_history(
+                    raw,
+                    local,
+                    final if state == "sent" else "",
+                    status,
+                    ms,
+                    win,
+                    delivery=state,
+                    candidate=final,
+                )
+                print(f"[dictation] ASR {asr_ms}ms polish={status} {ms}ms delivery={state}", flush=True)
             except Exception as exc:
-                print(f"[dictation] transcribe failed: {exc}", file=sys.stderr, flush=True)
-                self.error_count += 1
-                if self.session_active:
-                    msg = f"某段识别失败：{exc}\n仍在继续聆听，可再按 Ctrl+Alt 结束"
-                    GLib.idle_add(self._set_tooltip_safe, msg)
+                print(f"[dictation] 转写失败：{exc}", file=sys.stderr, flush=True)
+                if session is self.session:
+                    self.error_count += 1
+            finally:
                 self.segments.task_done()
-                continue
-            done = threading.Event()
-            delivery: dict[str, object] = {}
-            GLib.idle_add(self._deliver_segment, after_rules, target_window, done, delivery)
-            done.wait(timeout=15)
-            if not raw_text:
-                continue
-            if llm_cfg.get("enabled") and after_rules and delivery.get("pasted"):
-                gen_id = int(delivery["gen_id"])
-                cancel_event: threading.Event = delivery["cancel_event"]  # type: ignore[assignment]
-                threading.Thread(
-                    target=self._async_polish_and_replace,
-                    args=(
-                        gen_id,
-                        cancel_event,
-                        raw_text,
-                        after_rules,
-                        target_window,
-                        win_class,
-                        llm_cfg,
-                        list(hotwords),
-                        list(rules),
-                        prior_context,
-                    ),
-                    name=f"dictation-llm-polish-{gen_id}",
-                    daemon=True,
-                ).start()
-            else:
-                append_history(raw_text, after_rules, after_rules, "off", 0, win_class)
 
-    def _async_polish_and_replace(
-        self,
-        gen_id: int,
-        cancel_event: threading.Event,
-        raw_text: str,
-        after_rules: str,
-        target_window: int | None,
-        win_class: str,
-        llm_cfg: dict,
-        hotwords: list[str],
-        rules: list[dict],
-        context_text: str = "",
-    ) -> None:
-        stop_watch = threading.Event()
-        is_term = _is_terminal_window(win_class)
-        if not is_term:
-            threading.Thread(
-                target=_watch_user_input,
-                args=(cancel_event, stop_watch),
-                name=f"dictation-input-watch-{gen_id}",
-                daemon=True,
-            ).start()
-        t_llm = time.time()
+    def _deliver_segment(self, session, text, delivery, done):
         try:
-            text_after, llm_status = self.polisher.polish(
-                after_rules,
-                llm_cfg,
-                hotwords,
-                app_context=win_class,
-                context_text=context_text,
-            )
-            llm_ms = int((time.time() - t_llm) * 1000)
-        except Exception as exc:
-            stop_watch.set()
-            print(f"[dictation] async LLM polish error: {exc}", file=sys.stderr, flush=True)
-            append_history(raw_text, after_rules, after_rules, "error", 0, win_class)
-            return
-        stop_watch.set()
-
-        final_text = after_rules
-        if llm_status == "ok" and text_after:
-            final_text = apply_correction_rules(text_after, rules)
-            print(
-                f"[dictation] LLM修正({llm_ms / 1000:.2f}s): {after_rules} -> {final_text}",
-                flush=True,
-            )
-        else:
-            print(
-                f"[dictation] LLM修正未生效({llm_status})，保留原上屏文本",
-                file=sys.stderr,
-                flush=True,
-            )
-        append_history(raw_text, after_rules, final_text, llm_status, llm_ms, win_class)
-        if self.closed or llm_status != "ok" or not final_text or final_text == after_rules:
-            return
-        if is_term:
-            print("[dictation] 终端窗口跳过自动 Ctrl+Z 替换", flush=True)
-            GLib.idle_add(self._set_tooltip_safe, f"AI 修正建议（终端未自动替换）：{final_text}")
-            return
-        if cancel_event.is_set() or gen_id != self._polish_gen:
-            print("[dictation] 用户已操作或开始新输入，跳过自动替换", flush=True)
-            GLib.idle_add(self._set_tooltip_safe, f"AI 修正建议（未覆盖）：{final_text}")
-            return
-        GLib.idle_add(
-            self._apply_async_polish,
-            gen_id,
-            target_window,
-            win_class,
-            after_rules,
-            final_text,
-            cancel_event,
-        )
-
-    def _apply_async_polish(
-        self,
-        gen_id: int,
-        target_window: int | None,
-        win_class: str,
-        after_rules: str,
-        final_text: str,
-        cancel_event: threading.Event,
-    ) -> bool:
-        if (
-            self.closed
-            or gen_id != self._polish_gen
-            or cancel_event.is_set()
-            or final_text == after_rules
-            or _is_terminal_window(win_class)
-            or self.x11.active_window() != target_window
-        ):
-            print("[dictation] 替换前校验未通过，保留原文本", flush=True)
-            return False
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        previous_clipboard = clipboard.wait_for_text()
-        clipboard.set_text(final_text, -1)
-        clipboard.store()
-        primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
-        previous_primary = primary.wait_for_text()
-        primary.set_text(final_text, -1)
-        if not self.x11.undo():
-            return False
-        time.sleep(0.06)
-        self.x11.paste(target_window, refocus=False)
-        self.last_text = final_text
-        self._active_polish_cancel = None
-        GLib.timeout_add(
-            900, self._restore_clipboards, final_text, previous_clipboard, previous_primary
-        )
-        self.bubble.set_tooltip_text("AI 已原地修正上一句")
-        return False
-
-    def _deliver_segment(
-        self,
-        text: str,
-        target_window: int | None,
-        done: threading.Event,
-        delivery: dict[str, object] | None = None,
-    ) -> bool:
-        try:
-            if text and not self.closed:
-                self._cancel_pending_polish()
-                cancel_event = threading.Event()
-                self._active_polish_cancel = cancel_event
-                pasted = self._paste_text(text, target_window)
-                self.last_text = text
+            if session.cancelled.is_set() or self.closed:
+                return False
+            sent = False
+            try:
+                if session is self.session and not session.edited.is_set() and not session.draft:
+                    title = self.x11.title(session.target)
+                    if (not session.title or session.title == title) and (
+                        not session.focus or session.focus == self.x11.focus()
+                    ):
+                        sent = self._paste_text(text, session.target)
+            except Exception as exc:
+                print(f"[dictation] 粘贴失败：{exc}", file=sys.stderr)
+            self.last_text = text
+            if sent:
                 self.delivered_count += 1
-                if delivery is not None:
-                    delivery["pasted"] = pasted
-                    delivery["gen_id"] = self._polish_gen
-                    delivery["cancel_event"] = cancel_event
-        except Exception as exc:
-            print(f"[dictation] paste failed: {exc}", file=sys.stderr, flush=True)
-            self.error_count += 1
+                delivery["state"] = "sent"
+            else:
+                session.draft += text
+                self.pending_text += text
+                delivery["state"] = "saved"
+                self._set_tooltip_safe("文字已暂存 · 右键复制待取回文字")
+            if session is self.session:
+                self.banner.preview = "" if sent else "未自动输入 · 右键复制待取回文字"
+                if self.session_active:
+                    self.banner.show_status("listening", self.delivered_count)
         finally:
-            self.segments.task_done()
-            if self.session_active and not self.closed:
-                self.bubble.set_state("listening", f"已自动输入 {self.delivered_count} 段 · 静音3秒成段")
-                self.banner.show_status("listening", self.delivered_count)
             done.set()
         return False
 
@@ -1738,36 +1765,79 @@ class DictationApplication:
             self.bubble.set_tooltip_text(text)
         return False
 
-    def _paste_text(self, text: str, target_window: int | None) -> bool:
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        previous_clipboard = clipboard.wait_for_text()
-        clipboard.set_text(text, -1)
-        clipboard.store()
-        primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
-        previous_primary = primary.wait_for_text()
-        primary.set_text(text, -1)
-        pasted = self.x11.paste(target_window, refocus=True)
-        GLib.timeout_add(900, self._restore_clipboards, text, previous_clipboard, previous_primary)
-        return pasted
+    def _paste_text(self, text, target_window):
+        if not text or not target_window or self.x11.active_window() != target_window:
+            return False
+        if "\n" in text or "\r" in text or "\x00" in text:
+            return False
+        # Keep the original selection across back-to-back pastes, not the last transcript.
+        for sel in (Gdk.SELECTION_CLIPBOARD, Gdk.SELECTION_PRIMARY):
+            clip = Gtk.Clipboard.get(sel)
+            current = clip.wait_for_text()
+            prior = self._clip_restore.get(sel)
+            original = prior[1] if prior and prior[0] == current else current
+            if original is None and sel == Gdk.SELECTION_CLIPBOARD and clip.wait_is_image_available():
+                original = clip.wait_for_image()
+            self._clip_restore[sel] = (text, original)
+            clip.set_text(text, -1)
+        self._clip_generation = getattr(self, "_clip_generation", 0) + 1
+        GLib.timeout_add(900, self._restore_clipboards, self._clip_generation)
+        sent = self.x11.paste(target_window)
+        if not sent:
+            self._restore_clipboards()
+        return sent
 
-    @staticmethod
-    def _restore_clipboards(
-        pasted_text: str, previous_clipboard: str | None, previous_primary: str | None
-    ) -> bool:
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        if clipboard.wait_for_text() == pasted_text:
-            if previous_clipboard is None:
-                clipboard.clear()
-            else:
-                clipboard.set_text(previous_clipboard, -1)
-                clipboard.store()
-        primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
-        if primary.wait_for_text() == pasted_text:
-            if previous_primary is None:
-                primary.clear()
-            else:
-                primary.set_text(previous_primary, -1)
+    def _restore_clipboards(self, gen=None):
+        if gen is not None and gen != self._clip_generation:
+            return False
+        saved, self._clip_restore = self._clip_restore, {}
+        for sel, (text, old) in saved.items():
+            clip = Gtk.Clipboard.get(sel)
+            if clip.wait_for_text() == text:
+                if old is None:
+                    clip.clear()
+                elif not isinstance(old, str):
+                    clip.set_image(old)
+                    clip.store()
+                else:
+                    clip.set_text(old, -1)
+                    if sel == Gdk.SELECTION_CLIPBOARD:
+                        clip.store()
         return False
+
+    def _copy_pending(self):
+        self._restore_clipboards()
+        clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clip.set_text(self.pending_text, -1)
+        clip.store()
+        self.pending_text = ""
+        self._set_tooltip_safe("已复制暂存文字")
+
+    def _learn(self):
+        dialog = Gtk.Dialog(title="记住一处纠错", transient_for=self.bubble, modal=True)
+        dialog.add_buttons("取消", Gtk.ResponseType.CANCEL, "记住", Gtk.ResponseType.OK)
+        box = dialog.get_content_area()
+        box.set_border_width(16)
+        box.set_spacing(8)
+        before, after = Gtk.Entry(), Gtk.Entry()
+        before.set_placeholder_text("误识别的短语（至少两个字）")
+        after.set_placeholder_text("以后写成…")
+        if self.last_text:
+            box.add(Gtk.Label(label="上句：" + self.last_text[-36:], selectable=True))
+        box.add(before)
+        box.add(after)
+        notice = Gtk.Label(label="保存后按字面替换，并加入个人词典")
+        box.add(notice)
+        dialog.show_all()
+        try:
+            while dialog.run() == Gtk.ResponseType.OK:
+                try:
+                    self.prefs.remember(before.get_text(), after.get_text())
+                    break
+                except (ValueError, OSError) as exc:
+                    notice.set_text(str(exc))
+        finally:
+            dialog.destroy()
 
     def _return_to_ready(self) -> bool:
         if not self.session_active and self.bubble.state not in {"listening", "warming"}:
@@ -1776,13 +1846,19 @@ class DictationApplication:
 
     def show_menu(self, event) -> None:
         menu = Gtk.Menu()
-        dev_label = "V100 GPU" if self.asr.device == "cuda" else "CPU"
+        dev_label = {"rocm": "7900 XTX", "cuda": "V100", "cpu": "CPU", "auto": "自动选卡"}[
+            self.asr.device
+        ]
         if self.asr_ready:
             status_text = "已就绪"
         elif self._asr_warming:
             status_text = "加载中"
         else:
-            status_text = f"按需休眠（闲置{self.asr_idle_seconds}s释放显存）" if self.asr_idle_seconds > 0 else "未加载"
+            status_text = (
+                f"按需休眠（闲置{self.asr_idle_seconds}s释放显存）"
+                if self.asr_idle_seconds > 0
+                else "未加载"
+            )
         state = Gtk.MenuItem(label=f"Qwen3-ASR ({dev_label}) · {status_text}")
         state.set_sensitive(False)
         menu.append(state)
@@ -1790,13 +1866,24 @@ class DictationApplication:
         hint = Gtk.MenuItem(label=f"按 {self.hotkey_label} 或点悬浮球 开始/结束")
         hint.set_sensitive(False)
         menu.append(hint)
-        seg_hint = Gtk.MenuItem(label=f"静音 {self.silence_ms // 1000} 秒自动成段输入")
+        seg_hint = Gtk.MenuItem(label=f"静音 {self.silence_ms / 1000:g} 秒自动成段输入")
         seg_hint.set_sensitive(False)
         menu.append(seg_hint)
         repeat = Gtk.MenuItem(label="再次输入上次文字")
         repeat.set_sensitive(bool(self.last_text))
         repeat.connect("activate", lambda *_: self._repeat_last_text())
         menu.append(repeat)
+        if self.pending_text:
+            pending = Gtk.MenuItem(label="复制待取回文字（未自动输入）")
+            pending.connect("activate", lambda *_: self._copy_pending())
+            menu.append(pending)
+        learn = Gtk.MenuItem(label="记住一处纠错…")
+        learn.connect("activate", lambda *_: self._learn())
+        menu.append(learn)
+        if self.session_active or self.segments.unfinished_tasks:
+            cancel = Gtk.MenuItem(label="取消剩余听写 · Esc")
+            cancel.connect("activate", lambda *_: self.cancel_recording())
+            menu.append(cancel)
         menu.append(Gtk.SeparatorMenuItem())
         llm_cfg = self.prefs.get().get("llm_polish", {})
         llm_item = Gtk.CheckMenuItem(label="AI 大模型修正（1235 优先，失败切 DeepSeek）")
@@ -1824,11 +1911,12 @@ class DictationApplication:
             self.session_active = False
             self._pending_stop_gen += 1
             self._pending_stop_active = False
-        self._cancel_pending_polish()
+        self.session.cancelled.set()
+        self.session.watch_stop.set()
         self.banner.hide_banner()
+        self._restore_clipboards()
         self.recorder.close()
-        self.asr.unload_model()
-        self.asr.shutdown()
+        self.asr.close()
         self.x11.close()
         Gtk.main_quit()
 
@@ -1849,9 +1937,9 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--asr-device",
-        choices=["cuda", "cpu"],
-        default=os.getenv("DICTATION_ASR_DEVICE", "cuda"),
-        help="ASR inference device (default: cuda, falls back to cpu on load failure)",
+        choices=["auto", "rocm", "cuda", "cpu"],
+        default=os.getenv("DICTATION_ASR_DEVICE", "auto"),
+        help="ASR inference device (auto: 7900 XTX, V100, CPU)",
     )
     parser.add_argument(
         "--hotkey",
@@ -1862,7 +1950,7 @@ def parse_arguments() -> argparse.Namespace:
         "--silence-ms",
         type=int,
         default=int(os.getenv("DICTATION_SILENCE_MS", str(SILENCE_SEGMENT_MS))),
-        help="silence duration in ms that ends a speech segment (default 3000)",
+        help="silence duration in ms that ends a speech segment (default 1200)",
     )
     parser.add_argument(
         "--prefs",

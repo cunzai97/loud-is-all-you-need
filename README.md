@@ -63,27 +63,17 @@ cd /home/pan/work/local-voice-ai
 
 桌面壳使用 PySide6 WebEngine。设置、记忆和参考音频默认保存在 `$XDG_DATA_HOME/local-voice-ai`（默认 `~/.local/share/local-voice-ai`）。
 
-## 桌面语音输入悬浮球（CPU）
+## 桌面语音输入悬浮球（X11）
 
-项目另带一个轻量的 GTK3 桌面听写工具。它使用独立的 `8770` 端口把 Qwen3-ASR 常驻在 CPU，不占用 GPU，也不会依赖主助手、LLM 或 TTS 服务。当前实现面向 Linux X11；Wayland 会阻止通用的全局快捷键和向其他应用注入按键。
+运行 `./dictation.sh`，或使用已安装的用户服务 `dictation-bubble.service`。两种入口只需选一种。Ctrl+Alt 或单击悬浮球切换录音，Esc 取消未提交的内容。默认静音 1.2 秒分段，单段最多 25 秒，停止时保留 250 毫秒收尾。麦克风常驻，仅保留最近 1.5 秒环形缓冲。按键前最多 800 毫秒可用于补齐句首，按键后必须有语音证据。
 
-```bash
-./dictation.sh
-```
-
-- 按住悬浮球或 `Ctrl+Space` 说话，松开后立即停止录音并识别，不依赖环境噪声和停顿判定。
-- 拖动悬浮球不会提交录音；单次最长录制 30 秒。
-- 识别结果会通过 X11 通用的 `Shift+Insert` 文本粘贴到录音开始前的焦点窗口，兼容终端与浏览器输入框；程序会临时同步并随后恢复中键选择区，目标窗口失效时仍会保留在系统剪贴板。
-- 拖动悬浮球可改变位置，右键可以再次输入上次文字或退出。
-- ASR 日志写入 `logs/dictation-asr.log`；退出悬浮球会同时释放常驻 CPU 模型。
-
-如需每次登录桌面后自动启动：
-
-```bash
-./scripts/install-dictation-autostart.sh
-```
-
-默认复用 `config.env` 的 `ASR_MODEL`，也可以通过 `DICTATION_ASR_PORT`、`DICTATION_CPU_THREADS` 或命令行 `--model`、`--port` 调整。若仍希望使用旧的停顿自动提交方式，可显式使用 `./dictation.sh --auto-stop`。
+- 首次录音与模型启动并行。按次探测 7900 XTX（可用至少 6144 MiB）、V100（至少 5632 MiB）、CPU。已在本次服务中加载的设备可以复用。GPU 加载失败或转写失败时保留音频顺序回退。下一次录音重新评估。默认闲置 60 秒且队列已排空后退出专用进程，约每 10 秒检查一次。仅 GTK 和麦克风常驻，闲置不保留 ASR 的 GPU 上下文。
+- ASR 使用专用端口 8770，只管理自己创建的进程。已有其他服务占用该端口时拒绝接管。主助手的 8766 服务独立。模型路径可用 `--model` 设置，脚本会读取 config.env，直接运行 Python 时请使用环境变量或参数。
+- `--asr-device auto|rocm|cuda|cpu`、`--silence-ms 1200`、`--asr-idle-seconds 60` 可覆盖默认行为。空闲时间 0 表示不自动退出。可用 `DICTATION_ROCM_VENV` 指定相同 Python 版本的 ROCm 虚拟环境，默认检查 .venv-asr-rocm，再检查本机 ComfyUI-ROCm714 的 .venv-rocm10.1。只对 AMD 子进程设置依赖路径，不改变 ComfyUI 或系统 Python。ASR 虚拟环境提供固定版本的 Transformers。当前选择器按本机单张 Navi 31 24 GB 与 NVIDIA 设备 0 设计。
+- GPU 就绪时，每约 4 秒对最近最多 8 秒语音做临时预览，实际提交仍按完整分段转写。预览不写入历史，不触发大模型。正式结果先做本地断句、口吃和型号规范化。润色沿用个人配置的模型顺序，默认等候最多 1600 毫秒，超时或关键内容变化时保留本地文本。只粘贴一次，不自动执行撤销。
+- 目标窗口、焦点或标题变化，以及停止后继续手动操作时，结果可能改为暂存。右键可复制待取回文字。X11 只能确认粘贴按键已发出，无法保证目标应用已接收。Esc 无法撤回已经发出的段落。
+- 右键“记住一处纠错…”可保存短语替换和热词。个人偏好 dictation_prefs.json 支持热更新。`live_preview` 控制预览，`llm_polish.wait_ms` 控制等待上限（0–5000 毫秒），`coding_mode` 为 auto/on/off。可添加 `"project_hotwords": {"my-project": ["AppRouter", "useSession"]}` 按标题或同次录音前文匹配。标题仅本机匹配。ASR 仅取少量词，避免整表复述。
+- `logs/dictation_history.jsonl` 的新记录中 candidate 是拟提交文本，delivery 为 sent/saved/cancelled，final 仅记录已发送的文本。模型进程日志在 `logs/dictation-asr.log`。离线测试运行 `.venv/bin/python -m pytest -q tests/test_dictation.py`。
 
 ## 设置页
 

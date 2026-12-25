@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import os
+import time
+import signal
+
+
 import threading
 from pathlib import Path
 from typing import Literal
@@ -15,6 +19,17 @@ from transformers.models.qwen3_asr.feature_extraction_qwen3_asr import (
 )
 
 from app.config_store import ConfigStore
+
+
+def _follow_parent():
+    parent = int(os.environ["DICTATION_PARENT"])
+    while os.getppid() == parent:
+        time.sleep(1)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+if os.getenv("DICTATION_PARENT"):
+    threading.Thread(target=_follow_parent, daemon=True).start()
 
 
 _config = ConfigStore().get()
@@ -43,6 +58,9 @@ def load_model(model_path: str, device: str) -> None:
             return
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA 不可用，请改用 CPU")
+        if device == "cuda" and os.getenv("DICTATION_BACKEND") == "rocm":
+            if "gfx1100" not in str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")):
+                raise RuntimeError("所选 ROCm 设备不是 gfx1100")
         unload_model()
         processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
         # preprocessor_config.json 声明的是通用 WhisperFeatureExtractor，丢了
@@ -86,6 +104,18 @@ def unload_model() -> None:
 def health() -> dict:
     return {
         "ok": True,
+        "pid": os.getpid(),
+        "instance": os.getenv("DICTATION_INSTANCE", ""),
+        "backend": (
+            "cpu"
+            if os.getenv("DICTATION_BACKEND") == "cpu"
+            else "rocm"
+            if torch.version.hip
+            else "cuda"
+            if torch.version.cuda
+            else "cpu"
+        ),
+        "gpu_name": torch.cuda.get_device_name(0) if loaded_device == "cuda" else "",
         "loaded": model is not None,
         "model": loaded_model_path or MODEL_PATH,
         "device": loaded_device,
@@ -99,7 +129,9 @@ def load(payload: LoadRequest) -> dict:
     try:
         load_model(payload.model_dir, payload.device)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"ASR 加载失败：{type(exc).__name__}: {exc}") from exc
+        raise HTTPException(
+            status_code=503, detail=f"ASR 加载失败：{type(exc).__name__}: {exc}"
+        ) from exc
     return health()
 
 
@@ -128,8 +160,7 @@ async def transcribe(request: Request) -> dict:
         context_text = unquote(request.headers.get("x-asr-context") or "").strip()[:400]
         if context_text:
             system_text = (
-                "Chinese\n"
-                f"对话上下文（仅用于纠正同音字和专有名词，不要朗读出来）：\n{context_text}"
+                f"Chinese\n对话上下文（仅用于纠正同音字和专有名词，不要朗读出来）：\n{context_text}"
             )
         else:
             system_text = "Chinese"
@@ -145,7 +176,9 @@ async def transcribe(request: Request) -> dict:
         inputs = processor.apply_chat_template(
             conversations, tokenize=True, add_generation_prompt=True, return_dict=True
         ).to(model.device, model.dtype)
-        output = model.generate(**inputs, max_new_tokens=256)
+        output = model.generate(
+            **inputs, max_new_tokens=48 if request.headers.get("x-asr-preview") == "1" else 256
+        )
         generated = output[:, inputs["input_ids"].shape[1] :]
         text = processor.decode(generated, return_format="transcription_only")[0]
     return {"text": str(text).strip()}

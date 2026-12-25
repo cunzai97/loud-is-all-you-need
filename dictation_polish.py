@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import socket
 import sys
 import threading
 import time
@@ -13,9 +12,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent
-DEFAULT_PREFS_PATH = Path(
-    os.getenv("DICTATION_PREFS", str(ROOT_DIR / "dictation_prefs.json"))
-)
+DEFAULT_PREFS_PATH = Path(os.getenv("DICTATION_PREFS", str(ROOT_DIR / "dictation_prefs.json")))
 
 HOTWORD_CHAR_BUDGET = 230
 ASR_CONTEXT_CHAR_LIMIT = 380
@@ -24,6 +21,9 @@ NUM_CHARS = "0-9０-９一二三四五六七八九十百千万亿两零〇点.%+
 NUM_PATTERN = f"[{NUM_CHARS}]+"
 
 DEFAULT_PREFS: dict[str, Any] = {
+    "live_preview": True,
+    "coding_mode": "auto",
+    "project_hotwords": {},
     "hotwords": [
         "千问",
         "Qwen",
@@ -50,6 +50,7 @@ DEFAULT_PREFS: dict[str, Any] = {
         "prewarm_on_record": True,
         "warmup_timeout_seconds": 90,
         "style": "light",
+        "wait_ms": 1600,
         "custom_prompt": "",
         "models": [],
     },
@@ -129,6 +130,7 @@ def _validate_rules(raw: Any) -> list[dict[str, Any]]:
                 "pattern": pattern,
                 "replacement": replacement,
                 "enabled": bool(item.get("enabled", True)),
+                "literal_word": bool(item.get("literal_word", False)),
             }
         )
     return rules
@@ -146,84 +148,15 @@ def apply_rule(text: str, pattern: str, replacement: str) -> str:
     return regex.sub(lambda m: replacement.replace(NUM_TOKEN, m.group(1)), text)
 
 
-_CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
-
-
-def _norm_pinyin(syllable: str, fuzzy: bool) -> str:
-    s = syllable.lower()
-    if not fuzzy:
-        return s
-    for src, dst in (("zh", "z"), ("ch", "c"), ("sh", "s")):
-        if s.startswith(src):
-            s = dst + s[2:]
-            break
-    if s.startswith("l"):
-        s = "n" + s[1:]
-    for src, dst in (("ing", "in"), ("eng", "en"), ("ang", "an")):
-        if s.endswith(src):
-            s = s[: -len(src)] + dst
-            break
-    return s
-
-
-def apply_pinyin_hotwords(text: str, hotwords: list[str]) -> str:
-    """Replace exact-length Chinese homophones matching configured hotwords.
-
-    Conservative by design:
-    - Requires pypinyin (graceful no-op if missing).
-    - Applies only to pure-CJK hotwords of length >= 2.
-    - Length 2 requires exact toneless pinyin match (e.g. 前问/千文 -> 千问).
-    - Length >= 3 also folds common zh/z, ch/c, sh/s, n/l, in/ing, en/eng, an/ang.
-    """
-    if not text or not hotwords:
-        return text
-    try:
-        from pypinyin import Style, lazy_pinyin
-    except ImportError:
-        return text
-
-    cands: list[str] = []
-    seen: set[str] = set()
-    for w in hotwords:
-        word = str(w).strip()
-        if len(word) >= 2 and _CJK_ONLY_RE.match(word) and word not in seen:
-            seen.add(word)
-            cands.append(word)
-    if not cands:
-        return text
-
-    # Longest hotwords first so multi-word phrases win over shorter substrings.
-    cands.sort(key=len, reverse=True)
-    result = text
-    for hw in cands:
-        n = len(hw)
-        if len(result) < n:
-            continue
-        fuzzy = n >= 3
-        hw_py = [_norm_pinyin(p, fuzzy) for p in lazy_pinyin(hw, style=Style.NORMAL)]
-        chars = list(result)
-        i = 0
-        out: list[str] = []
-        while i <= len(chars) - n:
-            seg = "".join(chars[i : i + n])
-            if seg != hw and _CJK_ONLY_RE.match(seg):
-                seg_py = [_norm_pinyin(p, fuzzy) for p in lazy_pinyin(seg, style=Style.NORMAL)]
-                if seg_py == hw_py:
-                    out.append(hw)
-                    i += n
-                    continue
-            out.append(chars[i])
-            i += 1
-        out.extend(chars[i:])
-        result = "".join(out)
-    return result
-
-
 def apply_correction_rules(text: str, rules: list[dict[str, Any]]) -> str:
     current = text
     for rule in _validate_rules(rules):
         if rule["enabled"]:
-            current = apply_rule(current, rule["pattern"], rule["replacement"])
+            if rule["literal_word"]:
+                pattern = r"(?<![a-zA-Z0-9_])" + re.escape(rule["pattern"]) + r"(?![a-zA-Z0-9_])"
+                current = re.sub(pattern, lambda m: rule["replacement"], current)
+            else:
+                current = apply_rule(current, rule["pattern"], rule["replacement"])
     return current
 
 
@@ -250,6 +183,9 @@ def append_history(
     llm_status: str,
     llm_ms: int,
     window_class: str = "",
+    *,
+    delivery="unknown",
+    candidate="",
 ) -> None:
     """Append a structured record for long-term homophone/hotword analysis."""
     try:
@@ -261,6 +197,8 @@ def append_history(
             "raw": raw_text,
             "after_rules": after_rules,
             "final": final_text,
+            "candidate": candidate,
+            "delivery": delivery,
             "llm_status": llm_status,
             "llm_ms": llm_ms,
         }
@@ -271,7 +209,7 @@ def append_history(
 
 
 _CODING_APP_RE = re.compile(
-    r"code|cursor|zed|windsurf|pycharm|idea|neovim|nvim|vim|emacs|terminal|konsole|alacritty|kitty|wezterm|xterm|tilix|warp|tmux",
+    r"code|qoder|cursor|zed|windsurf|pycharm|idea|neovim|nvim|vim|emacs|terminal|konsole|alacritty|kitty|wezterm|xterm|tilix|warp|tmux",
     re.IGNORECASE,
 )
 
@@ -301,10 +239,11 @@ def build_polish_messages(
             "请结合前文理解它，只输出 <asr_input> 这一段对应的整理结果。"
         )
 
-    if app_context and _CODING_APP_RE.search(app_context):
+    if is_coding(app_context):
         system += (
             f"\n当前输入窗口偏向开发/终端环境（{app_context}）："
-            "请优先保留英文缩写、命令名、路径、变量/模型名和技术术语的原样英文写法。"
+            "请保留英文缩写、命令名、路径、变量/模型名、端口和否定条件。不要发明新参数。"
+            "删除卡壳后重说的半句，保留最后表达完整的版本。显卡名按 7900 XTX、V100 书写。"
         )
 
     words = normalize_hotwords(hotwords, budget=600)
@@ -374,6 +313,24 @@ class PrefsStore:
         with self._lock:
             return json.loads(json.dumps(self._prefs, ensure_ascii=False))
 
+    def remember(self, before: str, after: str) -> None:
+        before, after = before.strip(), after.strip()
+        if not before or not after or before == after or max(len(before), len(after)) > 48:
+            raise ValueError("请输入不同的短语，最长 48 字")
+        if len(before) < 2 or before in after or NUM_TOKEN in before + after:
+            raise ValueError("原词至少两个字符，且不能包含在新词中")
+        self._reload_if_needed()
+        with self._lock:
+            updated = self.get()
+            rules = [r for r in _validate_rules(updated["correction_rules"]) if r["pattern"] != before]
+            rules.append(
+                {"pattern": before, "replacement": after, "enabled": True, "literal_word": True}
+            )
+            updated["correction_rules"] = rules
+            updated["hotwords"] = [after] + [w for w in updated["hotwords"] if w != after]
+            self._write_file(updated)
+            self._prefs = updated
+
     def set_llm_enabled(self, enabled: bool) -> None:
         self._reload_if_needed()
         with self._lock:
@@ -432,7 +389,14 @@ class LLMPolisher:
         key_file = str(entry.get("api_key_file", "") or "").strip()
         if key_file:
             try:
-                return Path(key_file).expanduser().read_text(encoding="utf-8").strip().splitlines()[0].strip()
+                return (
+                    Path(key_file)
+                    .expanduser()
+                    .read_text(encoding="utf-8")
+                    .strip()
+                    .splitlines()[0]
+                    .strip()
+                )
             except (OSError, IndexError):
                 return ""
         return ""
@@ -479,7 +443,9 @@ class LLMPolisher:
             if entry.get("prewarm", True):
                 timeout = float(entry.get("probe_timeout_seconds", 8))
                 model = self._resolve_model(base, entry, api_key)
-                payload = self._base_payload(model, [{"role": "user", "content": "hi"}], entry, max_tokens=8)
+                payload = self._base_payload(
+                    model, [{"role": "user", "content": "hi"}], entry, max_tokens=8
+                )
                 req = urllib.request.Request(
                     chat_url,
                     data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -652,6 +618,7 @@ class LLMPolisher:
         ctx_tail = context_text.strip()[-24:] if context_text else ""
         if len(ctx_tail) >= 12 and ctx_tail not in text and ctx_tail in cleaned:
             raise ValueError("echoed_context_leak")
+        cleaned = normalize_dictation(cleaned)
         return cleaned
 
     def polish(
@@ -670,6 +637,7 @@ class LLMPolisher:
 
         now = time.monotonic()
         with self._lock:
+
             def rank(item: dict[str, Any]) -> int:
                 k = self._entry_key(item)
                 state = self._states.get(k)
@@ -677,8 +645,6 @@ class LLMPolisher:
                     return 3
                 if now < self._skip_until.get(k, 0.0):
                     return 2
-                if k in self._probing:
-                    return 1
                 return 0
 
             ordered = sorted(entries, key=rank)
@@ -716,6 +682,8 @@ class LLMPolisher:
                 )
                 continue
             self._record_success(key)
+            if not safe_polish(text, cleaned):
+                return text, "guarded"
             if label != first_label or cand_rank != 0:
                 print(
                     f"[dictation] 已由模型 [{label}] 修正({time.time() - t0:.2f}s)",
@@ -723,3 +691,137 @@ class LLMPolisher:
                 )
             return cleaned, "ok"
         return text, last_reason
+
+
+_WEB_APP = re.compile(r"chrome|chromium|firefox|brave|chatgpt|edge", re.I)
+_DEV_TERMS = {
+    "web": ["React", "TypeScript", "Vue", "Vite", "pnpm", "WebSocket", "useEffect", "Tailwind CSS"],
+    "ai": ["Codex", "Qoder", "Claude Code", "MCP", "OpenAI", "Prompt"],
+    "gpu": ["7900 XTX", "V100", "ROCm", "CUDA", "llama.cpp", "KV Cache", "prefill"],
+    "eda": ["Calibre", "Spectre", "Liberty", "DRC", "LVS", "标准单元库"],
+}
+
+
+def is_coding(window):
+    return bool(_CODING_APP_RE.search(window) or _WEB_APP.search(window))
+
+
+def select_terms(prefs, window, context="", title=""):
+    # Only local matches are used. Never send a raw window title or file contents.
+    hint = (title + " " + context).lower()
+    mode = prefs.get("coding_mode", "auto")
+    projects = prefs.get("project_hotwords", {})
+    words = [
+        rule["replacement"]
+        for rule in _validate_rules(prefs.get("correction_rules"))
+        if rule["literal_word"] and rule["enabled"]
+    ]
+    for name, terms in projects.items():
+        if name and name.lower() in hint and isinstance(terms, list):
+            words.extend(terms)
+    if mode != "off" and (mode == "on" or is_coding(window)):
+        if re.search(r"eda|calibre|spectre|标准单元|版图", hint):
+            words.extend(_DEV_TERMS["eda"])
+        elif re.search(r"llama|gpu|显卡|显存|推理|v100|7900|rocm|cuda|语音", hint):
+            words.extend(_DEV_TERMS["gpu"])
+        else:
+            words.extend(["7900 XTX", "V100"] + _DEV_TERMS["web"])
+        words.extend(_DEV_TERMS["ai"])
+        words.extend(_DEV_TERMS["gpu"])
+    return normalize_hotwords(words + prefs.get("hotwords", []), budget=450)
+
+
+# Limit edits to a known complete SKU. Never guess the suffix of a bare 7900 or XT.
+_SKU = re.compile(
+    r"(?<![\da-z])(?:7\s*9\s*0\s*0|七\s*九\s*[零〇洞]\s*[零〇洞]|七千九百)"
+    r"[\s-]*(?:x|叉|插|差|艾克斯)\s*(?:t|踢|提|梯|替|一|衣|依|体)\s*(?:x|叉|插|差|艾克斯)(?![a-z\d])",
+    re.I,
+)
+_STUTTER = re.compile(
+    r"(然后的话|然后|就是|这个|那个|我觉得|我想|我发现|我们|可以|需要|如果|所以|"
+    r"比如说|能不能|还是|再使用|优先|的话|(?<![刚方人天秀英])才(?=才)|我(?=我)|它(?=它)|"
+    r"用(?=用来)|要(?=要去)|先(?=先把))"
+    r"(?:[，,、\s]*\1)+"
+)
+
+
+def normalize_dictation(text):
+    # Keep 看看、想想、试试、刚才才 and code / numeric repetitions intact.
+    text = _SKU.sub("7900 XTX", text)
+    text = re.sub(
+        r"(?<![a-zA-Z0-9])(?:V|微|维)\s*(?:一百|幺零零|一零零|100)(?![a-zA-Z0-9])",
+        "V100",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r"(?<![刚方人天秀英])才(?:[，,\s]*才)+(?=会|能|可|对|退|有|是|行|需要|知道|开始|把|用)",
+        "才",
+        text,
+    )
+    text = re.sub(r"(回|使|启|模|识|优|退)[。…，,\s]+(?=\1(?:退|用|动|型|别|化|回))", "", text)
+    text = re.sub(r"回[。…，,\s]+退(?=为|到|成)", "回退", text)
+    text = re.sub(r"(^|[，。！？,\s])(?:呃+|额+|嗯+)[，、,\s]+(?=\S)", r"\1", text)
+    text = re.sub(r"没[。…，,\s]+没(?=啥|有|什么|关系|问题)", "没", text)
+    text = re.sub(
+        r"(模型|显存|服务|项目|然后的话|这个项目|所以说|优先使用)(?:[、，,\s]*\1)+", r"\1", text
+    )
+    text = re.sub(r"然后的话[，,]\s*(?=如果)", "", text)
+    for _ in range(3):
+        cleaned = _STUTTER.sub(r"\1", text)
+        if cleaned == text:
+            break
+        text = cleaned
+    return text.strip()
+
+
+_PROTECTED = re.compile(
+    r"(?:https?://|[./~]+/?|--?|[+])?[a-zA-Z0-9_]+(?:[.:/\\@_+-][a-zA-Z0-9_]+)*"
+    r"|[零〇一二三四五六七八九十百千万两]+(?:点[零一二三四五六七八九]+)?"
+    r"|不|没|别|勿|禁止|仅|只|必须|保留|排除|除外|无需|无须|取消|禁用|启用|删除|允许"
+)
+
+
+def safe_polish(original, candidate):
+    if (
+        not candidate
+        or len(candidate) < len(original) * 0.55
+        or len(candidate) > len(original) * 1.5 + 8
+    ):
+        return False
+    if any(
+        ch in candidate and ch not in original
+        for ch in ("\n", "\r", "\x00", "`", "$", ";", "|", "&", ">", "<")
+    ):
+        return False
+    if _PROTECTED.findall(original) != _PROTECTED.findall(candidate):
+        return False
+    # Reject reversed scope even if the bag of identifiers is unchanged.
+    for marker in ("不要", "不能", "禁止", "不允许", "只改", "仅改", "别改", "无需"):
+        if original.count(marker) != candidate.count(marker):
+            return False
+        if marker in original:
+
+            def targets(text):
+                return [re.sub(r"[，。、\s]", "", part)[:4] for part in text.split(marker)[1:]]
+
+            if targets(original) != targets(candidate):
+                return False
+    return True
+
+
+def echoes_terms(text, words, prior=""):
+    def compact(t):
+        return re.sub(r"[\W_]", "", t.lower())
+
+    flat = compact(text)
+    if not flat:
+        return False
+    if any(
+        mark in text for mark in ("个人词典热词", "仅在同音或近音", "上文已输入内容", "不要主动插入")
+    ):
+        return True
+    if len(flat) >= 14 and flat in compact(prior):
+        return True
+    terms = [compact(w) for w in words if compact(w)]
+    return any("".join(terms[i : i + 4]) in flat for i in range(len(terms) - 3))
