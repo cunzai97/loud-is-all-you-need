@@ -1,0 +1,12 @@
+[Unit]
+Description=Local Voice AI application and TTS service
+After=network-online.target local-voice-asr.service local-voice-index-tts.service local-voice-cosy-tts.service
+Wants=network-online.target local-voice-asr.service local-voice-index-tts.service local-voice-cosy-tts.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pan/work/local-voice-ai
+Environment=CUDA_VISIBLE_DEVICES=0
+ExecStart=/home/pan/work/local-voice-ai/scripts/start-app.sh
+Restart=always
+RestartSec=3

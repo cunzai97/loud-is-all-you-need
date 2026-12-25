@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Voice · 本地语音助手</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="glow glow-warm"></div>
+  <div class="glow glow-cool"></div>
+  <main class="shell">
+    <header>
+      <div class="brand"><span class="brand-dot"></span><span class="brand-name">Local Voice</span><span class="brand-sub">本地语音助手</span></div>
+      <div class="header-actions">
+        <div class="privacy"><b></b> 音频全程本地 · 仅 LLM 走外部接口</div>
+        <button id="openSettings">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          设置
+        </button>
+      </div>
+    </header>
+
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="eyebrow-dot"></span> 本地实时语音链路</p>
+        <h1>说吧，<br><em>我在听。</em></h1>
+        <p class="lead">识别与发声都在本机完成，语言模型可接入 OpenAI 或任意兼容接口。按下麦克风，直接说话就好。</p>
+      </div>
+      <div class="orb-wrap">
+        <button id="mic" class="orb" aria-label="开始语音对话">
+          <span class="rings"></span>
+          <span class="mic-icon"></span>
+          <small>开始说话</small>
+        </button>
+        <div class="status-line"><span id="stateDot"></span><strong id="state">正在连接</strong><span id="emotionTag" class="emotion-tag"></span></div>
+        <div class="meter"><i id="meter"></i></div>
+      </div>
+    </section>
+
+    <section class="workspace">
+      <div class="conversation">
+        <div class="section-title"><span class="chip">对话</span><button id="clear">清空记录</button></div>
+        <div id="messages" class="messages">
+          <div class="empty">对话记录将出现在这里 · 也可以先在下方输入文字试试</div>
+        </div>
+        <form id="textForm" class="composer">
+          <input id="textInput" autocomplete="off" placeholder="输入文字，测试 LLM → TTS 链路">
+          <button type="submit">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg>
+            发送
+          </button>
+        </form>
+      </div>
+
+      <aside>
+        <div class="section-title"><span class="chip">引擎状态</span></div>
+        <div class="engine-cards">
+          <div class="engine-card">
+            <dt>语言模型</dt>
+            <dd><b id="llmDot"></b><span>OpenAI 兼容接口</span></dd>
+            <small id="llmStatus">请在设置中接入 API</small>
+          </div>
+          <div class="engine-card">
+            <dt>语音识别</dt>
+            <dd><b id="asrDot"></b><span>Qwen3-ASR 1.7B</span></dd>
+            <small id="asrStatus">正在检查 ASR 服务…</small>
+          </div>
+          <div class="engine-card">
+            <dt>语音合成</dt>
+            <dd><b id="ttsDot"></b><span id="ttsName">Qwen3-TTS 1.7B</span></dd>
+            <small id="ttsStatus">正在检查 TTS 模型…</small>
+          </div>
+        </div>
+        <div class="clone-status">
+          <div class="clone-heading"><span>参考音频 · 声音克隆</span><strong id="cloneState">尚未导入</strong></div>
+          <label class="audio-drop" for="refAudio">
+            <input id="refAudio" name="audio" type="file" accept="audio/*,.wav,.flac,.mp3,.ogg,.m4a,.aac">
+            <b id="audioName">＋ 导入参考音频</b>
+            <small>WAV / FLAC / MP3 / OGG / M4A / AAC · 导入后自动转换</small>
+          </label>
+          <audio id="audioPreview" controls hidden></audio>
+          <p id="cloneHint">只保存参考音频，不做预提取；合成时由 TTS 模型直接读取。</p>
+        </div>
+        <div id="metrics" class="metrics">ASR — · LLM — · TTS —</div>
+      </aside>
+    </section>
+  </main>
+  <dialog id="settingsDialog">
+    <form method="dialog" class="settings-head"><div><small>CONTROL PANEL</small><h2>设置</h2></div><button value="cancel" aria-label="关闭">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button></form>
+    <div class="settings-grid">
+      <section class="settings-block">
+        <h3><span class="block-num">01</span> 语言模型</h3>
+        <p class="block-desc">OpenAI 兼容接口 · 仅回答环节联网</p>
+        <label>API 地址<input id="llmBaseUrl" placeholder="https://api.openai.com/v1"></label>
+        <label>API Key<input id="llmApiKey" type="password" placeholder="留空保留当前密钥"></label>
+        <label>模型名<input id="llmModel" placeholder="gpt-4.1-mini；留空自动获取"></label>
+        <label class="prompt-editor">系统提示词
+          <textarea id="systemPrompt" maxlength="12000" rows="8" placeholder="定义助手身份、语气、回答长度和限制"></textarea>
+          <small><span id="systemPromptCount">0</span> / 12000 · 留空恢复内置语音助手提示词</small>
+        </label>
+        <div class="settings-actions"><button id="saveSettings" type="button">保存设置</button><button id="testLlm" class="ghost" type="button">测试连接</button></div>
+        <p id="settingsHint"></p>
+      </section>
+      <section class="settings-block">
+        <h3><span class="block-num">02</span> 本地语音模型</h3>
+        <p class="block-desc">ASR / TTS 全部在本地运行</p>
+        <label>语音合成引擎
+          <select id="ttsEngine">
+            <option value="qwen3">Qwen3-TTS 1.7B · 声音克隆</option>
+            <option value="cosyvoice3">Fun-CosyVoice3 0.5B · 流式克隆</option>
+            <option value="indextts2_5">IndexTTS-2.5 · 情绪克隆</option>
+          </select>
+        </label>
+        <label>声音风格 / 情绪指令
+          <input id="ttsInstruction" maxlength="300" placeholder="例如：开心、亲切，语速稍快，像朋友聊天">
+        </label>
+        <label>ASR / TTS 运行设备
+          <select id="speechDevice">
+            <option value="cuda">CUDA / V100（默认，实时）</option>
+            <option value="cpu">CPU / Ryzen 7 9700X（性能测试）</option>
+          </select>
+        </label>
+        <label class="switch-row"><input id="allowBargeIn" type="checkbox"><b>允许语音打断助手</b></label>
+        <p class="engine-hint">默认关闭：助手播音时暂停麦克风识别，避免扬声器回声或杂音中断回答。</p>
+        <p id="ttsEngineHint" class="engine-hint"></p>
+        <div class="tts-test-bench">
+          <label>固定文本试听<input id="ttsTestText" value="你好，这是本地声音克隆模型的音质对比测试。" maxlength="500"></label>
+          <div><button id="testTts" type="button">生成试听</button><span id="ttsTestHint">不经过 LLM，不写入记忆</span></div>
+          <audio id="ttsTestAudio" controls hidden></audio>
+        </div>
+        <label>模型存储目录<input id="modelDirectory"></label>
+        <div class="field-row">
+          <label>默认下载源
+            <select id="downloadSource">
+              <option value="modelscope">ModelScope（默认）</option>
+              <option value="huggingface">Hugging Face（备用）</option>
+            </select>
+          </label>
+          <label>Hugging Face 镜像<input id="modelMirror" placeholder="https://hf-mirror.com"></label>
+        </div>
+        <div class="settings-actions"><button id="saveSpeechSettings" type="button">应用语音设置</button></div>
+        <p id="speechSettingsHint"></p>
+        <div id="modelList" class="model-list"></div>
+      </section>
+      <section class="settings-block memory-block">
+        <div class="memory-left">
+          <h3><span class="block-num">03</span> 长期记忆</h3>
+          <p class="block-desc">SQLite 全本地存储 · 回答前召回相关历史</p>
+          <label class="switch-row"><input id="memoryEnabled" type="checkbox"><b>启用记忆召回</b></label>
+          <label>召回条数<input id="memoryLimit" type="number" min="1" max="10"></label>
+          <div class="memory-meta"><strong id="memoryCount">0</strong><small>已保存对话轮次</small></div>
+          <button id="clearMemory" class="danger" type="button">清空长期记忆</button>
+        </div>
+        <div id="memoryList" class="memory-list"></div>
+      </section>
+    </div>
+  </dialog>
+  <script src="/static/app.js"></script>
+</body>
+</html>

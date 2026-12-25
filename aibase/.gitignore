@@ -1,0 +1,28 @@
+/bin/
+/lib/
+/build*/
+/.ai-base/
+/.test-data/
+__pycache__/
+*.pyc
+*.tmp
+*.tmp-*
+
+# Local offline compiler package; source checkouts use CMake or an explicitly supplied toolchain.
+/toolchain/
+
+# Runtime/private state and credentials must never enter source history.
+.env
+.env.*
+*.key
+*.p12
+*.pfx
+*.jks
+*.log
+*.lock
+*.artifact
+/sessions/
+/artifacts/
+provider.json
+credentials
+credentials.*

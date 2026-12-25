@@ -1,0 +1,14 @@
+[Unit]
+Description=Local Voice AI Qwen3 ASR worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pan/work/local-voice-ai
+Environment=CUDA_VISIBLE_DEVICES=0
+ExecStart=/home/pan/work/local-voice-ai/scripts/start-asr-hf.sh
+ExecStartPost=/bin/bash -c 'for i in {1..240}; do /usr/bin/curl -fsS http://127.0.0.1:8766/health >/dev/null && exit 0; sleep 1; done; exit 1'
+TimeoutStartSec=250
+Restart=on-failure
+RestartSec=3
