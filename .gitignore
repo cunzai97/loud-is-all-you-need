@@ -31,3 +31,6 @@ persona.md
 *.gguf
 *.safetensors
 build/bdist.*/
+
+# Vendored public CA bundle pinned by aibase/vendor/ca/SHA256SUMS
+!/aibase/vendor/ca/cacert.pem
