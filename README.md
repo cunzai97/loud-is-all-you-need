@@ -10,8 +10,8 @@ Loud 把语音识别从 AI 编程工具中独立出来，成为 **跨 Agent 的�
 
 > Built for AI coding, where ordinary dictation often struggles with mixed-language prompts, technical vocabulary, identifiers, and command-line flags. Loud provides a reusable local-first voice-input layer for Linux/X11, separate from the coding agent itself. Use the same dictation workflow across tools that accept ordinary text input, with no Agent-specific integration.
 
-- **面向 AI 编程的内置润色 / Coding-aware polish.** 内置专为 AI 编程口述设计的精简大模型润色提示词（<1000 tokens）：果断清理语气词、结巴与碎停顿，结合上下文修正开发术语误识与中途改口，严格保住文件/路径/命令/端口/数字/否定条件，并且**不打乱说话人原有的叙述顺序和语言结构**，方便对照检查。
-- **自定义热词与可持续优化 / Custom hotwords & learning.** 在「设置 → 个人词典」即可随时自定义你的项目热词与术语；配合本地持续学习（兼容 `batch` 模式的 `attempted` 历史记录）自动整理候选词，人工审核后生效。另有可选录音收集与实验性 LoRA 训练工具。
+- **内置 AI 编程润色模板，支持自定义 / Built-in AI coding polish prompt (customizable).** 内置专为 AI 编程口述设计的精简大模型润色提示词模板（<1000 tokens）：果断清理语气词、结巴与碎停顿，结合上下文修正开发术语误识与中途改口，严格保住文件/路径/命令/端口/数字/否定条件，并且**不打乱说话人原有的叙述顺序和语言结构**，方便对照检查。同时支持通过自定义提示词模板（`style: "custom"` + `custom_prompt`）按需调整润色风格。
+- **可扩展词表与持续学习 / Hotwords & continuous learning.** 在「设置 → 个人词典」管理项目热词与术语；本地持续学习兼容 `batch` 模式的 `attempted` 历史记录，自动整理候选词、人工审核后生效。另有可选录音收集与实验性 LoRA 训练工具。
 - **本地优先 / Local by default.** Qwen3-ASR 0.6B/1.7B 离线运行，新装不保存录音或长期转写正文。外部润色默认关闭，只有你明确启用相应 OpenAI 兼容服务才会发送文本；无需注册账户。
 - **不绑任何编程 Agent / No Agent lock-in.** 按一下开始录音，再按一下结束。在终端、IDE 或浏览器里共用同一套快捷键、热词和润色体验，换一个 Agent 不需要换输入工具。
 
