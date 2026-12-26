@@ -5,10 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/pan/work/CosyVoice
+WorkingDirectory=%h/work/CosyVoice
 Environment=CUDA_VISIBLE_DEVICES=0
-Environment=COSYVOICE_REPO=/home/pan/work/CosyVoice
-Environment=PYTHONPATH=/home/pan/work/CosyVoice:/home/pan/work/CosyVoice/third_party/Matcha-TTS:/home/pan/work/local-voice-ai
-ExecStart=/home/pan/work/local-voice-ai/scripts/start-cosy-tts.sh
+Environment=COSYVOICE_REPO=%h/work/CosyVoice
+Environment=PYTHONPATH=%h/work/CosyVoice:%h/work/CosyVoice/third_party/Matcha-TTS:%h/work/local-voice-ai
+ExecStart=%h/work/local-voice-ai/scripts/start-cosy-tts.sh
 Restart=on-failure
 RestartSec=3

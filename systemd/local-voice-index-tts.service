@@ -5,14 +5,14 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/pan/work/index-tts
+WorkingDirectory=%h/work/index-tts
 Environment=CUDA_VISIBLE_DEVICES=0
 Environment=HF_ENDPOINT=https://hf-mirror.com
-Environment=INDEX_TTS_REPO=/home/pan/work/index-tts
-Environment=INDEX_TTS_MODEL=/home/pan/.local/share/local-voice-ai/models/IndexTTS-2.5
+Environment=INDEX_TTS_REPO=%h/work/index-tts
+Environment=INDEX_TTS_MODEL=%h/.local/share/local-voice-ai/models/IndexTTS-2.5
 Environment=INDEX_TTS_S2MEL_FP16=1
 Environment=INDEX_TTS_TORCH_COMPILE=1
-Environment=PYTHONPATH=/home/pan/work/index-tts:/home/pan/work/local-voice-ai
-ExecStart=/home/pan/work/index-tts/.venv/bin/python -m uvicorn workers.index_tts:app --app-dir /home/pan/work/local-voice-ai --host 127.0.0.1 --port 8767 --log-level info
+Environment=PYTHONPATH=%h/work/index-tts:%h/work/local-voice-ai
+ExecStart=%h/work/index-tts/.venv/bin/python -m uvicorn workers.index_tts:app --app-dir %h/work/local-voice-ai --host 127.0.0.1 --port 8767 --log-level info
 Restart=on-failure
 RestartSec=3

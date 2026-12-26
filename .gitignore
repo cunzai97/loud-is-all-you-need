@@ -26,6 +26,7 @@ config.env
 *.bak*
 dictation_prefs.json*
 persona.md
+docs/个人语音识别测试集.md
 *.log
 *.sqlite*
 *.gguf

@@ -1,0 +1,669 @@
+[
+  {
+    "id": "q01",
+    "wav": "audio/q01.wav",
+    "reference": "我刚从外面回来，感觉今天比昨天冷了不少。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [],
+    "forbidden": [],
+    "tail": "不少",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q02",
+    "wav": "audio/q02.wav",
+    "reference": "明天下午三点半左右，我们再一起看看这个结果。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [],
+    "forbidden": [],
+    "tail": "结果",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q03",
+    "wav": "audio/q03.wav",
+    "reference": "这个东西我已经下载好了，你看一下放在哪里比较合适。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [],
+    "forbidden": [],
+    "tail": "合适",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q04",
+    "wav": "audio/q04.wav",
+    "reference": "我觉得阳朔这边的山和水，还是要按照现实的样子来做。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [
+      "阳朔"
+    ],
+    "forbidden": [],
+    "tail": "来做",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q05",
+    "wav": "audio/q05.wav",
+    "reference": "先保存这个文件，然后把它移到学习盘。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [
+      "学习盘"
+    ],
+    "forbidden": [],
+    "tail": "学习盘",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q06",
+    "wav": "audio/q06.wav",
+    "reference": "在使用前，先检查一下配置有没有问题。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [
+      "使用前"
+    ],
+    "forbidden": [
+      "显存"
+    ],
+    "tail": "问题",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q07",
+    "wav": "audio/q07.wav",
+    "reference": "参考前文的要求，把最后一部分写完整。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [
+      "前文"
+    ],
+    "forbidden": [
+      "显存"
+    ],
+    "tail": "完整",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q08",
+    "wav": "audio/q08.wav",
+    "reference": "我先去吃饭，等我回来再继续。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [],
+    "forbidden": [],
+    "tail": "继续",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q09",
+    "wav": "audio/q09.wav",
+    "reference": "你看一下 Testchip 的设计进度，先不要修改原来的文件。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "Testchip"
+    ],
+    "forbidden": [
+      "TypeScript"
+    ],
+    "tail": "文件",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q10",
+    "wav": "audio/q10.wav",
+    "reference": "这个标准单元库的 PPA 评估，最好跑完整个数字流程。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "PPA",
+      "标准单元库"
+    ],
+    "forbidden": [],
+    "tail": "数字流程",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q11",
+    "wav": "audio/q11.wav",
+    "reference": "这次 RO 的频率已经出来了，接着比较上升沿和下降沿。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "RO",
+      "上升沿",
+      "下降沿"
+    ],
+    "forbidden": [],
+    "tail": "下降沿",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q12",
+    "wav": "audio/q12.wav",
+    "reference": "先跑 Calibre 的 DRC，确认没问题以后再跑 LVS。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "Calibre",
+      "DRC",
+      "LVS"
+    ],
+    "forbidden": [],
+    "tail": "LVS",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q13",
+    "wav": "audio/q13.wav",
+    "reference": "单步延迟大约八皮秒，不是整个延迟链只有八皮秒。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "单步延迟",
+      "延迟链"
+    ],
+    "forbidden": [],
+    "tail": "八皮秒",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q14",
+    "wav": "audio/q14.wav",
+    "reference": "用 Spectre 仿真一下，看看不同 PVT 条件下的 setup 和 hold。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "Spectre",
+      "PVT",
+      "setup",
+      "hold"
+    ],
+    "forbidden": [],
+    "tail": "hold",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q15",
+    "wav": "audio/q15.wav",
+    "reference": "这次先别改版图，我要看看 Testchip。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "Testchip",
+      "版图"
+    ],
+    "forbidden": [
+      "TypeScript"
+    ],
+    "tail": "Testchip",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q16",
+    "wav": "audio/q16.wav",
+    "reference": "如果前一级驱动偏小，后一级的输入负载可能就成了瓶颈。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "输入负载"
+    ],
+    "forbidden": [],
+    "tail": "瓶颈",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q17",
+    "wav": "audio/q17.wav",
+    "reference": "我急需使用显存。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "显存"
+    ],
+    "forbidden": [
+      "使用前"
+    ],
+    "tail": "显存",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q18",
+    "wav": "audio/q18.wav",
+    "reference": "把 V100 上面这个模型先卸载掉，过会儿再加载。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "V100"
+    ],
+    "forbidden": [],
+    "tail": "加载",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q19",
+    "wav": "audio/q19.wav",
+    "reference": "我想比较一下 Vulkan 和 ROCm，看看哪个引擎更快。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "Vulkan",
+      "ROCm"
+    ],
+    "forbidden": [],
+    "tail": "更快",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q20",
+    "wav": "audio/q20.wav",
+    "reference": "这个模型上下文设成一百六十八 K，显存至少留两 G。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "显存"
+    ],
+    "forbidden": [],
+    "tail": "两 G",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q21",
+    "wav": "audio/q21.wav",
+    "reference": "我感觉 llama.cpp 的输出速度比 Strata 快不少。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "llama.cpp",
+      "Strata"
+    ],
+    "forbidden": [],
+    "tail": "不少",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q22",
+    "wav": "audio/q22.wav",
+    "reference": "Muse 的视觉模块最好等到需要看图时再加载。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "Muse"
+    ],
+    "forbidden": [],
+    "tail": "加载",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q23",
+    "wav": "audio/q23.wav",
+    "reference": "这次用 Q4_K_M 量化，KV Cache 保持 Q8 精度。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "Q4_K_M",
+      "KV Cache",
+      "Q8"
+    ],
+    "forbidden": [],
+    "tail": "精度",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q24",
+    "wav": "audio/q24.wav",
+    "reference": "我觉得现在这种方式还是比较占用显存。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "显存"
+    ],
+    "forbidden": [
+      "使用前"
+    ],
+    "tail": "显存",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q25",
+    "wav": "audio/q25.wav",
+    "reference": "这个网页用 TypeScript 写的，先解决编译错误。",
+    "window": "ChatGPT",
+    "title": "软件开发",
+    "domain_hotwords": [
+      "TypeScript",
+      "Git",
+      "API",
+      "HTTP",
+      "React",
+      "Vue"
+    ],
+    "expected": [
+      "TypeScript"
+    ],
+    "forbidden": [
+      "Testchip"
+    ],
+    "tail": "错误",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q26",
+    "wav": "audio/q26.wav",
+    "reference": "我准备把项目的 API 改成 HTTP 接口。",
+    "window": "ChatGPT",
+    "title": "软件开发",
+    "domain_hotwords": [
+      "TypeScript",
+      "Git",
+      "API",
+      "HTTP",
+      "React",
+      "Vue"
+    ],
+    "expected": [
+      "API",
+      "HTTP"
+    ],
+    "forbidden": [],
+    "tail": "接口",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q27",
+    "wav": "audio/q27.wav",
+    "reference": "用 Git 看一下这次提交的改动，先不要推送。",
+    "window": "ChatGPT",
+    "title": "软件开发",
+    "domain_hotwords": [
+      "TypeScript",
+      "Git",
+      "API",
+      "HTTP",
+      "React",
+      "Vue"
+    ],
+    "expected": [
+      "Git"
+    ],
+    "forbidden": [],
+    "tail": "推送",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q28",
+    "wav": "audio/q28.wav",
+    "reference": "我想把 React 和 Vue 的性能对比一下。",
+    "window": "ChatGPT",
+    "title": "软件开发",
+    "domain_hotwords": [
+      "TypeScript",
+      "Git",
+      "API",
+      "HTTP",
+      "React",
+      "Vue"
+    ],
+    "expected": [
+      "React",
+      "Vue"
+    ],
+    "forbidden": [],
+    "tail": "一下",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q29",
+    "wav": "audio/q29.wav",
+    "reference": "你先把这个 Bug 修了，测试通过以后再开 PR。",
+    "window": "ChatGPT",
+    "title": "软件开发",
+    "domain_hotwords": [
+      "TypeScript",
+      "Git",
+      "API",
+      "HTTP",
+      "React",
+      "Vue"
+    ],
+    "expected": [
+      "Bug",
+      "PR"
+    ],
+    "forbidden": [],
+    "tail": "PR",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q30",
+    "wav": "audio/q30.wav",
+    "reference": "我现在不是让你马上修改，我主要是想确认这个方法是否合理，如果没问题，再给我做一个小规模验证。",
+    "window": "ChatGPT",
+    "title": "日常对话",
+    "domain_hotwords": [],
+    "expected": [],
+    "forbidden": [],
+    "tail": "验证",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q31",
+    "wav": "audio/q31.wav",
+    "reference": "Testchip 的目标是单步延迟在八皮秒左右，而且每个码都要单调，最后再检查实际测量误差是否符合要求。",
+    "window": "ChatGPT",
+    "title": "EDA 芯片设计",
+    "domain_hotwords": [
+      "Testchip",
+      "标准单元库",
+      "PPA",
+      "RO",
+      "Calibre",
+      "DRC"
+    ],
+    "expected": [
+      "Testchip",
+      "单步延迟",
+      "单调"
+    ],
+    "forbidden": [
+      "TypeScript"
+    ],
+    "tail": "符合要求",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  },
+  {
+    "id": "q32",
+    "wav": "audio/q32.wav",
+    "reference": "我想把千问这个模型和 Cohere 的模型对比一下，不仅要看识别准确率，还要看输出速度以及显存占用。",
+    "window": "ChatGPT",
+    "title": "AI 模型 GPU 显存",
+    "domain_hotwords": [
+      "显存",
+      "V100",
+      "Vulkan",
+      "ROCm",
+      "CUDA",
+      "llama.cpp"
+    ],
+    "expected": [
+      "Cohere",
+      "显存"
+    ],
+    "forbidden": [],
+    "tail": "显存占用",
+    "cuts_ms": [],
+    "recording_note": "正常自然语速；每句之间留3秒，数字或英文按平时读法，长句自然停顿"
+  }
+]
