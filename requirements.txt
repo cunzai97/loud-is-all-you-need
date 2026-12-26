@@ -1,5 +1,0 @@
-qwen-asr==0.0.6
-websockets>=15.0
-python-multipart>=0.0.20
-av>=14
-webrtcvad-wheels>=2.0.14
