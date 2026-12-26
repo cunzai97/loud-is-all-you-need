@@ -1,0 +1,4 @@
+# GTK/PyGObject/pycairo installed via distribution packages; see docs/INSTALL.md
+numpy>=1.26,<3
+webrtcvad-wheels>=2.0.14,<3
+soundfile>=0.12,<1
