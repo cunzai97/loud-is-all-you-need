@@ -148,7 +148,7 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 gi.require_version("Gtk", "3.0")
                 gi.require_version("Gdk", "3.0")
                 from gi.repository import Gtk, Gdk, GLib
-                sys.path.insert(0, str(ROOT))
+                sys.path.insert(0, str(ROOT / "src" / "loud_dictation"))
                 sys.path.insert(0, str(FILE.parent))
                 from dictation_clipboard import ClipboardGuard, GtkX11Clipboard
                 from dictation_batch import BatchSession, Piece, Result, join_text

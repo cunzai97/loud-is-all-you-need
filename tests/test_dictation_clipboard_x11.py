@@ -98,7 +98,7 @@ def _consumer():
 
 def _owner():
     Gtk, Gdk, GLib = _gtk()
-    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "src" / "loud_dictation"))
     from dictation_clipboard import ClipboardGuard, GtkX11Clipboard
 
     def line(process, timeout=4.0):
