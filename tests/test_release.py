@@ -57,6 +57,7 @@ class DesktopSourceTests(unittest.TestCase):
         code = """
 import os, sys
 from unittest.mock import MagicMock
+sys.path.insert(0, os.path.join(sys.argv[1], 'src', 'loud_dictation'))
 sys.path.insert(0, sys.argv[1])
 sys.modules['app'] = None
 for name in ('torch', 'numpy', 'fastapi', 'pydantic', 'transformers',

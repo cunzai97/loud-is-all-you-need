@@ -26,4 +26,4 @@ if ! "${GUI_PYTHON}" -c 'import gi, numpy, webrtcvad' >/dev/null 2>&1; then
     exit 2
 fi
 
-exec "${GUI_PYTHON}" "${ROOT_DIR}/dictation.py" "$@"
+exec "${GUI_PYTHON}" "${ROOT_DIR}/src/loud_dictation/dictation.py" "$@"

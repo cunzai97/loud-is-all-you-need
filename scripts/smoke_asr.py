@@ -16,7 +16,9 @@ def main():
     os.environ.update(CUDA_VISIBLE_DEVICES="", HIP_VISIBLE_DEVICES="", ROCR_VISIBLE_DEVICES="",
                       HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                       OMP_NUM_THREADS="2", MKL_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2")
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    ROOT = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(ROOT / "src" / "loud_dictation"))
+    sys.path.insert(0, str(ROOT))
     from dictation_model_config import local_asr_directory
     model, variant, _ = local_asr_directory(args.model, details=True)
     # TestClient calls the real HTTP app in-process; it never binds a public port.

@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 MIB = 1 << 20
 MIN_FREE = {"rocm": 6144, "cuda": 5632}
 PYVER = f"python{sys.version_info.major}.{sys.version_info.minor}"

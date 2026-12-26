@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loud-is-all-you-need"
+version = "0.1.0"
+description = "Local Qwen3-ASR push-to-talk dictation for Linux/X11 and AI coding"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src/loud_dictation", "."]
+testpaths = ["tests"]

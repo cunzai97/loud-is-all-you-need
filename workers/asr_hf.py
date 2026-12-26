@@ -19,6 +19,10 @@ from transformers.models.qwen3_asr.feature_extraction_qwen3_asr import (
     Qwen3ASRFeatureExtractor,
 )
 
+import sys
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src" / "loud_dictation")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 from slash_paths import DEFAULT_MODEL
 from workers.asr_decode import bounded_generate
 from workers.asr_personal_adapter import apply as apply_personal_adapter

@@ -17,7 +17,9 @@ import urllib.parse
 import urllib.request
 import wave
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src" / "loud_dictation"))
+sys.path.insert(0, str(ROOT))
 from dictation_polish import DEFAULT_PREFS, build_asr_context, select_terms
 
 SAMPLE_RATE = 16000

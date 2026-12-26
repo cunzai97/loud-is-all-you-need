@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from slash_paths import config_dir, state_dir
 
-ROOT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = Path(__file__).resolve().parents[2]
 def preferences_path():
     override = os.getenv("DICTATION_PREFS", "").strip()
     if override:

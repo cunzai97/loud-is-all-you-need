@@ -47,7 +47,7 @@ from dictation_batch import BatchSession, Piece as BatchPiece, Result as BatchRe
 from dictation_clipboard import ClipboardGuard, GtkX11Clipboard
 
 
-ROOT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = Path(__file__).resolve().parents[2]
 from slash_paths import DEFAULT_MODEL
 SAMPLE_RATE = 16_000
 FRAME_MS = 20
@@ -1705,8 +1705,8 @@ class DictationApplication:
         GLib.timeout_add(350, self.banner._follow)
 
     def start(self) -> None:
-        files = ["dictation.py", "dictation_final.py", "dictation_settings.py", "dictation_devices.py", "dictation_polish.py", "dictation_learning.py", "dictation_learning_ui.py", "dictation_training_data.py", "dictation_training_ui.py", "dictation_menu_preview.py", "dictation_history_hotkeys.py", "dictation_model_config.py", "dictation_endpoint_ui.py", "dictation_clipboard.py", "dictation_device_ui.py", "dictation_corpus_storage_ui.py", "dictation_context.py", "dictation_batch.py", "dictation_prelabel.py", "workers/asr_hf.py", "workers/asr_decode.py", "workers/asr_personal_adapter.py"]
-        files.extend(("slash_paths.py", "dictation_capture.py"))
+        files = [f"src/loud_dictation/{name}" for name in ("dictation.py", "dictation_final.py", "dictation_settings.py", "dictation_devices.py", "dictation_polish.py", "dictation_learning.py", "dictation_learning_ui.py", "dictation_training_data.py", "dictation_training_ui.py", "dictation_menu_preview.py", "dictation_history_hotkeys.py", "dictation_model_config.py", "dictation_endpoint_ui.py", "dictation_clipboard.py", "dictation_device_ui.py", "dictation_corpus_storage_ui.py", "dictation_context.py", "dictation_batch.py", "dictation_capture.py", "dictation_prelabel.py")] + ["workers/asr_hf.py", "workers/asr_decode.py", "workers/asr_personal_adapter.py"]
+        files.append("src/loud_dictation/slash_paths.py")
         build = hashlib.sha256(b"".join((ROOT_DIR / f).read_bytes() for f in files)).hexdigest()[:12]
         print(f"[dictation] build={build} pid={os.getpid()} mode={self.asr.device}", flush=True)
         self.bubble.show_all()
