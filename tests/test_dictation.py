@@ -268,7 +268,9 @@ def test_idle_shutdown(monkeypatch):
     a = app()
     a.asr_idle_seconds = 60
     a.asr_ready = True
-    a.last_asr_activity = time.monotonic() - 65
+    # CI VMs can have uptime below 65 seconds; keep the last activity positive.
+    monkeypatch.setattr(d, "time", NS(monotonic=lambda: 1000.0))
+    a.last_asr_activity = 935.0
     a._asr_warming = False
     a._pending_stop_active = False
     a.asr_lock = threading.Lock()
