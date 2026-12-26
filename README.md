@@ -1,5 +1,7 @@
 # Loud Is All You Need
 
+中文 | [English](README.en.md)
+
 **专为 AI 编程打造的通用本地语音输入。**
 
 **A universal local voice-input layer for AI coding.**

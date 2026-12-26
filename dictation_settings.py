@@ -258,7 +258,36 @@ class SettingsDialog(Gtk.Dialog):
         delivery = llm.get("batch_delivery")
         self.batch_delivery.set_active_id(delivery if delivery in ("copy", "paste") else "session")
         row(polish, 8, "批量模式投递", self.batch_delivery)
-        self.batch_delivery.set_tooltip_text("粘贴优先不等后台润色，会覆盖原有图片、文件列表或富文本，不能恢复。迟到的润色稿可右键复制。窗口切换或停止后有新输入时仅暂存。")
+        self.batch_delivery.set_tooltip_text("粘贴优先会先贴本地稿，并覆盖原有图片、文件列表或富文本。后台润色完成后，在未切窗口/焦点/未敲键盘时会自动 Ctrl+Z 替换（动鼠标不中断）；否则保留在右键菜单供复制。")
+        from dictation_polish import LIGHT_STYLE_PROMPT
+        self.polish_style = Gtk.ComboBoxText()
+        self.polish_style.append("light", "内置 AI 编程润色（保结构去口癖）")
+        self.polish_style.append("prompt", "需求描述整理（清晰任务指令）")
+        self.polish_style.append("custom", "自定义提示词")
+        cur_style = llm.get("style", "light")
+        self.polish_style.set_active_id(cur_style if cur_style in ("light", "prompt", "custom") else "light")
+        row(polish, 9, "润色提示词", self.polish_style)
+        prompt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.custom_prompt = Gtk.TextView()
+        self.custom_prompt.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.custom_prompt.get_buffer().set_text(str(llm.get("custom_prompt", "")))
+        prompt_scroll = Gtk.ScrolledWindow()
+        prompt_scroll.set_min_content_height(110)
+        prompt_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        prompt_scroll.add(self.custom_prompt)
+        prompt_box.pack_start(prompt_scroll, True, True, 0)
+        load_default_btn = Gtk.Button(label="载入内置 AI 编程模板作为起点")
+        def load_builtin_prompt(*_):
+            self.polish_style.set_active_id("custom")
+            self.custom_prompt.get_buffer().set_text(LIGHT_STYLE_PROMPT)
+        load_default_btn.connect("clicked", load_builtin_prompt)
+        prompt_box.pack_start(load_default_btn, False, False, 0)
+        row(polish, 10, "自定义提示词内容", prompt_box)
+        def style_widgets(*_):
+            is_custom = self.polish_style.get_active_id() == "custom"
+            self.custom_prompt.set_sensitive(is_custom)
+        self.polish_style.connect("changed", style_widgets)
+        style_widgets()
         def batch_widgets(*_):
             enabled = self.segment_mode.get_active_id() == "batch"
             self.batch_chars.set_sensitive(enabled)
@@ -269,8 +298,8 @@ class SettingsDialog(Gtk.Dialog):
             self.context_chars.set_sensitive(not enabled)
         self.segment_mode.connect("changed", batch_widgets)
         batch_widgets()
-        note(polish, 9, "按字数模式：ASR 一直独立运行并预览，约达到字数才异步整理（优先句尾；超长单段保留原稿），停止后一次尝试输入整次文稿。短话只整理一次；5秒超时、队满或失败保留本地文字。此模式不预热、不额外全文复核、不扩展前批上下文；复制模式不发粘贴键。成功发键不等于目标应用确认，需核对；不会把实时整理稿当作训练金标。")
-        note(polish, 10, "双段会延后上一段到下句出现；停止录音时提交剩余段。超时保留已有可信文字，已经提交的文字不会被自动覆盖。全文候选经核对后右键复制（最多4000字）。只有确认的本机服务或在纠错服务页明确授权接收同次前文／全文的服务才会收到扩展文本；回环地址也可能转发到云端。")
+        note(polish, 11, "按字数模式：ASR 一直独立运行并预览，约达到字数才异步整理（优先句尾；超长单段保留原稿），停止后一次尝试输入整次文稿。短话只整理一次；5秒超时、队满或失败保留本地文字。此模式不预热、不额外全文复核、不扩展前批上下文；复制模式不发粘贴键。成功发键不等于目标应用确认，需核对；不会把实时整理稿当作训练金标。")
+        note(polish, 12, "双段会延后上一段到下句出现；停止录音时提交剩余段。超时保留已有可信文字，已经提交的文字不会被自动覆盖。全文候选经核对后右键复制（最多4000字）。只有确认的本机服务或在纠错服务页明确授权接收同次前文／全文的服务才会收到扩展文本；回环地址也可能转发到云端。")
         from dictation_endpoint_ui import EndpointPage
         self.endpoints = EndpointPage(prefs,self)
         tabs.append_page(self.endpoints,Gtk.Label(label="纠错服务"))
@@ -340,6 +369,12 @@ class SettingsDialog(Gtk.Dialog):
                                       "segment_mode": self.segment_mode.get_active_id(),
                                       "batch_chars": self.batch_chars.get_value_as_int(),
                                       "batch_delivery": self.batch_delivery.get_active_id(),
+                                      "style": self.polish_style.get_active_id(),
+                                      "custom_prompt": self.custom_prompt.get_buffer().get_text(
+                                          self.custom_prompt.get_buffer().get_start_iter(),
+                                          self.custom_prompt.get_buffer().get_end_iter(),
+                                          False,
+                                      ).strip(),
                                       "context_chars": self.context_chars.get_value_as_int(),
                                       "final_review": self.final_review.get_active(),
                                       "final_review_wait_ms": self.final_review_wait.get_value_as_int()}}
