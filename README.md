@@ -1,15 +1,19 @@
 # Slash Is All You Need
 
-**越用越懂你的本地语音输入工具，不绑定任何 Agent。**
+**专为 AI 编程打造的通用本地语音输入。**
 
-说话输入代码需求、日常消息或专业术语。按一次开始，说完再按一次，文字直接到光标处。
+**A universal local voice-input layer for AI coding.**
 
-> **Local-first adaptive dictation for text-based agents.** Designed to recognize the way you actually speak, with a reviewable vocabulary, optional local adaptation, and no Agent-specific SDK or account. Built for Linux/X11.
+AI 编程时，语音输入应该让表达需求更自然，而不是让人反复修正识别结果。不同 AI 编程工具自带的语音识别能力参差不齐，尤其是中英混说的技术术语、API 名称、代码标识符和命令行参数，往往容易识别错误。换一个 Agent，又要重新适应一套输入方式。
 
-- **面向真实输入的识别质量 / Accurate dictation.** Qwen3-ASR 0.6B、1.7B 可选；上下文热词、术语保护、可靠收尾与可选大模型纠错，减少中英混说和专有词的误识别。识别或纠错失败时保留已有结果。
-- **持续优化 / Learn your vocabulary.** 本地词表学习推荐候选词，由你审核后生效；自愿收集并逐字校订个人语料，另有独立的实验性 LoRA 训练工具。不是无条件自动训练或自动提高准确率。
-- **本地优先 / Local by default.** ASR 离线运行，新装不保存录音和长期转写正文。只有你主动启用外部纠错服务，才会把相应文本交给该服务；无需注册账户。
-- **无 Agent 绑定 / Agent-independent.** 通过普通 X11 文本输入和剪贴板工作，不需要任何 Agent API、插件或特定服务商。切换 Agent 不需要换输入工具；受保护的非纯文本剪贴板会保留识别结果供你手动复制。
+Slash 把语音识别从 AI 编程工具中独立出来，成为 **跨 Agent 的通用输入层**：在 Linux/X11 的终端、IDE 或浏览器等普通文本输入场景中，使用同一套录音快捷键、术语词表和输入体验，无需接入任何 Agent SDK、插件或 API。
+
+> Built for AI coding, where ordinary dictation often struggles with mixed-language prompts, technical vocabulary, identifiers, and command-line flags. Slash provides a reusable local-first voice-input layer for Linux/X11, separate from the coding agent itself. Use the same dictation workflow across tools that accept ordinary text input, with no Agent-specific integration.
+
+- **面向 AI 编程的识别质量 / Coding-aware dictation.** Qwen3-ASR 0.6B、1.7B 可选；结合上下文热词、术语保护、可靠收尾与可选文字纠错，针对技术术语和中英混说减少识别错误。识别或纠错失败时保留已有结果。
+- **可持续优化 / Learn your vocabulary.** 自动整理本地历史中的候选词，人工审核后生效；可选择收集录音、在本机准备逐字校对候选，再试听确认。另有可选的实验性 LoRA 训练工具，不承诺自动变准。
+- **本地优先 / Local by default.** ASR 离线运行，新装不保存录音或长期转写正文。外部纠错默认关闭，只有你明确启用相应服务才会发送文本；无需注册账户。
+- **不绑任何编程 Agent / No Agent lock-in.** 按一下开始录音，再按一下结束。可安全输入时直接投递文字，受保护的非纯文本剪贴板等情况下保留结果供手动复制。换一个 Agent，不需要换输入工具。
 
 ## 日常怎么用
 1. 安装界面与 ASR 环境，准备本地 Qwen3-ASR HF 格式模型。**先看 [安装与诊断](docs/INSTALL.md)**。
