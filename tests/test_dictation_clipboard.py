@@ -312,6 +312,49 @@ def test_integration_pending_and_no_replay(monkeypatch):
     assert server.text("primary") == "file"
 
 
+@pytest.mark.parametrize("fmt", ["text/html", "image/png", "text/uri-list"])
+def test_explicit_paste_first_replaces_both_without_reading_old_payload(fmt):
+    from test_dictation import app
+    a = app()
+    server = CopyServer()
+    for selection in server.selections:
+        server.copy(selection, "opaque", (fmt,))
+    a._clipboard_guard = ClipboardGuard(server)
+    a.session.segment_mode = "batch"
+    a.session.batch_delivery = "paste"
+    a.x11.paste.return_value = True
+    text = "先核对参数，端口是 1235。" * 60
+    result = {}
+    a._deliver_segment(a.session, text, result, threading.Event())
+    assert result["state"] == "attempted"
+    assert not server.reads and all(server.text(s) == text for s in server.selections)
+    a.x11.paste.assert_called_once_with(11)
+    assert a._clipboard_guard.replaced
+    assert a.session.recognized == [text]
+
+
+@pytest.mark.parametrize("reason", ["focus", "window", "input", "readback"])
+def test_paste_first_still_checks_destination_and_payload(reason):
+    from test_dictation import app
+    a = app()
+    server = CopyServer()
+    a._clipboard_guard = ClipboardGuard(server)
+    a.session.segment_mode = "batch"
+    a.session.batch_delivery = "paste"
+    a.session.focus = 9
+    a.x11.focus.return_value = 8 if reason == "focus" else 9
+    a.x11.active_window.return_value = 22 if reason == "window" else 11
+    if reason == "input":
+        a.session.edited.set()
+    server.readback_ok = reason != "readback"
+    result = {}
+    a._deliver_segment(a.session, "保留草稿", result, threading.Event())
+    assert result["state"] == "saved" and a.session.draft == "保留草稿"
+    a.x11.paste.assert_not_called()
+    if reason != "readback":
+        assert not server.claims
+
+
 def test_first_unacknowledged_lease_cannot_be_destroyed_by_second_pair_segment():
     server = CopyServer()
     guard = ClipboardGuard(server)

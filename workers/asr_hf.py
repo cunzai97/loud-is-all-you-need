@@ -19,7 +19,7 @@ from transformers.models.qwen3_asr.feature_extraction_qwen3_asr import (
     Qwen3ASRFeatureExtractor,
 )
 
-from app.config_store import ConfigStore
+from slash_paths import DEFAULT_MODEL
 from workers.asr_decode import bounded_generate
 from workers.asr_personal_adapter import apply as apply_personal_adapter
 
@@ -35,10 +35,7 @@ if os.getenv("DICTATION_PARENT"):
     threading.Thread(target=_follow_parent, daemon=True).start()
 
 
-_config = ConfigStore().get()
-MODEL_PATH = os.getenv("ASR_MODEL", "").strip() or str(
-    Path(_config["models"]["directory"]).expanduser() / "Qwen3-ASR-0.6B-hf"
-)
+MODEL_PATH = os.getenv("ASR_MODEL", "").strip() or str(DEFAULT_MODEL)
 processor = None
 model = None
 loaded_model_path: str | None = None

@@ -114,8 +114,10 @@ class BatchSession:
             # Never slice an ASR source span/command to meet a character cap;
             # exceptionally long spans take a lossless unpolished path.
             proposed = (*self.pending, piece)
-            if self.pending and max(len(join_text(p.raw for p in proposed)),
-                                   len(join_text(p.local for p in proposed))) > HARD_BATCH_CHARS:
+            # Never let the polisher smooth over an unresolved acoustic gap.
+            if self.pending and (self.pending[-1].ordinal + 1 != piece.ordinal or
+                                 max(len(join_text(p.raw for p in proposed)),
+                                     len(join_text(p.local for p in proposed))) > HARD_BATCH_CHARS):
                 jobs.append(self._job())
             self.pending.append(piece)
             n = sum(len(p.raw) for p in self.pending)
@@ -141,9 +143,15 @@ class BatchSession:
             self.results[ticket] = result
             return True
 
-    def take_ready(self):
+    def take_ready(self, *, allow_local=False):
         with self.lock:
-            if self.cancelled or self.claimed or not self.sealed or len(self.jobs) != len(self.results):
+            if self.cancelled or self.claimed or not self.sealed:
+                return None
+            if allow_local:
+                for ticket, job in self.jobs.items():
+                    if ticket not in self.results:
+                        self.results[ticket] = Result(job, job.local, "background")
+            if len(self.jobs) != len(self.results):
                 return None
             self.claimed = True
             out = tuple(self.results[i] for i in range(len(self.jobs)))
@@ -176,3 +184,28 @@ class BatchSession:
             self.jobs.clear()
             self.results.clear()
             self.prior = ""
+
+
+def ordered_draft(results, expected, missing, recovered=None, include_placeholders=True):
+    """Preserve each accepted batch once, with failures at their true positions."""
+    if not results and not recovered:
+        return ""
+    parts = []
+    cursor = 1
+    recovered = recovered or {}
+    def fill(stop):
+        nonlocal cursor
+        while cursor < stop:
+            if cursor in missing:
+                replacement = recovered.get(cursor)
+                if replacement:
+                    parts.append(replacement)
+                elif include_placeholders:
+                    parts.append(f"【第{cursor}段未识别】")
+            cursor += 1
+    for result in results:
+        fill(result.job.pieces[0].ordinal)
+        parts.append(result.text)
+        cursor = result.job.pieces[-1].ordinal + 1
+    fill(expected + 1)
+    return join_text(parts)

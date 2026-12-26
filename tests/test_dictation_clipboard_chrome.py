@@ -183,9 +183,9 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 def dom():
                     return js('({text:document.getElementById("edit").textContent,pastes:window.pastes})')
 
-                def session(words, threshold=80, delay=0, focus_changed=False, cancel=False):
+                def session(words, threshold=80, delay=0, focus_changed=False, cancel=False, delivery="session"):
                     b = BatchSession(threshold)
-                    s = d.Session(xid, segment_mode="batch", batch=b, batch_delivery="session")
+                    s = d.Session(xid, segment_mode="batch", batch=b, batch_delivery=delivery)
                     s.focus = controller.focus()
                     s.batch_cfg = {}
                     a.session = s
@@ -266,6 +266,13 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 assert guard.backend.owner(sel) == rich_owner and not reads
                 assert dom() == {"text": "", "pastes": []}
                 print("rich clipboard unchanged; no payload reads; no paste", True, flush=True)
+
+                focus()
+                priority, expected, _ = session(words, delivery="paste")
+                assert priority.batch_delivery_state == "attempted"
+                assert dom() == {"text": expected, "pastes": [expected]}
+                assert not reads
+                print("paste-first: rich owner replaced, long text exact, one event", True, flush=True)
 
                 focus()
                 five, _, _ = session(["已经取消。"], cancel=True)

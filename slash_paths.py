@@ -16,3 +16,4 @@ CONFIG=config_dir()
 DATA=app_data_dir()
 STATE=state_dir()
 DEFAULT_MODEL=DATA/"models"/"Qwen3-ASR-1.7B"
+DEFAULT_CORPUS=DATA/"corpus"

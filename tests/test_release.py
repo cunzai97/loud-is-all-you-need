@@ -21,6 +21,7 @@ class DesktopSourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):parse("ctrl+esc")
     def test_no_default_adapter(self):
         self.assertEqual(apply(None,"unused","cpu"),{"version":"base","state":"default"})
+    @patch.dict(os.environ, {"XDG_STATE_HOME": "/unused", "LOCAL_VOICE_DATA_DIR": ""})
     def test_fresh_privacy_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)
@@ -49,6 +50,38 @@ class DesktopSourceTests(unittest.TestCase):
     def test_safe_compat_defaults(self):
         cfg=PrefsStore
         self.assertEqual(LLMPolisher._model_entries({"base_url":""}),[])
+    def test_standalone_worker_imports(self):
+        # The GUI's editable install of the old project can hide broken imports.
+        # Avoid GPU and heavyweight ASR dependencies in the desktop CI job.
+        root = Path(__file__).resolve().parents[1]
+        code = """
+import os, sys
+from unittest.mock import MagicMock
+sys.path.insert(0, sys.argv[1])
+sys.modules['app'] = None
+for name in ('torch', 'numpy', 'fastapi', 'pydantic', 'transformers',
+             'transformers.models.qwen3_asr.feature_extraction_qwen3_asr'):
+    sys.modules[name] = MagicMock()
+from workers.asr_hf import MODEL_PATH
+assert MODEL_PATH == os.environ['ASR_MODEL']
+import dictation_training_data
+import dictation_polish
+"""
+        env = {**os.environ, "ASR_MODEL": "/synthetic/asr"}
+        env.pop("DICTATION_PARENT", None)
+        subprocess.run([sys.executable, "-I", "-B", "-c", code, str(root)],
+                       env=env, check=True, timeout=15)
+    def test_doctor_is_headless(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "HOME": tmp, "DISPLAY": "", "SLASH_GUI_PYTHON": sys.executable,
+                   "DICTATION_PREFS": str(Path(tmp) / "missing.json"), "ASR_MODEL": tmp}
+            proc = subprocess.run([str(root / "dictation.sh"), "--doctor", "--json"],
+                                  cwd=tmp, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(any(row["check"] == "X11 会话" and not row["ready"]
+                                for row in json.loads(proc.stdout)))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
     def test_headless_entry(self):
         root=Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as t:

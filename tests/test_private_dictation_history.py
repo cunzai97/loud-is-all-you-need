@@ -59,3 +59,25 @@ def test_no_create_if_hardening_only(tmp_path):
     with pytest.raises(FileNotFoundError):
         _open_private_append(tmp_path / "not-yet-created", create=False)
     assert not list(Path(tmp_path).iterdir())
+
+
+def test_linked_logs_directory_but_never_a_linked_file(tmp_path, monkeypatch):
+    import dictation_polish as polish
+    root = tmp_path / "checkout"
+    logs = tmp_path / "existing-logs"
+    root.mkdir()
+    logs.mkdir()
+    (root / "logs").symlink_to(logs, target_is_directory=True)
+    monkeypatch.setattr(polish, "ROOT_DIR", root)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    history = logs / "dictation_history.jsonl"
+    history.write_text("existing\n")
+    polish.append_history("raw", "local", "final", "off", 0, persist_enabled=True)
+    assert history.read_text().startswith("existing\n{")
+    assert mode(history) == 0o600
+    other = logs / "untouched"
+    history.rename(other)
+    history.symlink_to(other)
+    before = other.read_bytes()
+    polish.append_history("test", "test", "test", "off", 0, persist_enabled=True)
+    assert other.read_bytes() == before

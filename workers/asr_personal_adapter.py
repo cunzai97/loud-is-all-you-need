@@ -8,9 +8,9 @@ import stat
 import sys
 import platform
 
-from app.config_store import app_data_dir
+from slash_paths import DEFAULT_CORPUS
 _CORPUS_OVERRIDE=os.getenv("DICTATION_CORPUS_ROOT")
-TRAINER=(Path(_CORPUS_OVERRIDE).expanduser() if _CORPUS_OVERRIDE else app_data_dir()/"personal-asr-training")/"trainer"
+TRAINER=(Path(_CORPUS_OVERRIDE).expanduser() if _CORPUS_OVERRIDE else DEFAULT_CORPUS)/"trainer"
 
 
 def _private(path, directory=False):

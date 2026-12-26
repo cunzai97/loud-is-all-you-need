@@ -40,14 +40,15 @@ from dictation_polish import (
 
 import numpy as np
 from dictation_final import recognize_final, pcm_stats, exception_reason
+from dictation_capture import CaptureTape, Span, MAX_FRAMES, boosted, split_pcm
+from dictation_batch import ordered_draft
 from dictation_context import SessionReview, RollingPair, review_settings, run_pair_review, run_final_review, pair_safe
 from dictation_batch import BatchSession, Piece as BatchPiece, Result as BatchResult, MAX_QUEUED as BATCH_MAX_QUEUED, join_text as join_batch_text
 from dictation_clipboard import ClipboardGuard, GtkX11Clipboard
 
 
 ROOT_DIR = Path(__file__).resolve().parent
-from app.config_store import app_data_dir
-DEFAULT_MODEL = app_data_dir() / "models" / "Qwen3-ASR-1.7B-hf"
+from slash_paths import DEFAULT_MODEL
 SAMPLE_RATE = 16_000
 FRAME_MS = 20
 FRAME_BYTES = SAMPLE_RATE * 2 * FRAME_MS // 1000
@@ -304,6 +305,20 @@ class X11Controller:
         X11.XFlush(self.display)
         return all(sent)
 
+    def undo(self, target: int | None) -> bool:
+        if not target or self.active_window() != target:
+            return False
+        ctrl = self._keycode(b"Control_L")
+        key_z = self._keycode(b"z")
+        if not ctrl or not key_z:
+            return False
+        sent = [
+            XTEST.XTestFakeKeyEvent(self.display, key, down, 0)
+            for key, down in ((ctrl, True), (key_z, True), (key_z, False), (ctrl, False))
+        ]
+        X11.XFlush(self.display)
+        return all(sent)
+
 
 @dataclass
 class Session:
@@ -320,6 +335,7 @@ class Session:
     # Definitely unattempted delivery only; uncertain and sent pieces stay
     # out of this suffix so an explicit recovery cannot duplicate a paste.
     unsent_parts: list[str] = field(default_factory=list)
+    copied_draft: bool = False
     capture_outcome: str = ""
     training_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     training_started_at: float = field(default_factory=time.time)
@@ -329,6 +345,16 @@ class Session:
     training_pending: int = 0
     training_lock: threading.Lock = field(default_factory=threading.Lock)
     training_order: dict[int, int] = field(default_factory=dict)
+    audio_spans: dict[int, Span] = field(default_factory=dict)
+    missing_segments: set[int] = field(default_factory=set)
+    silent_segments: set[int] = field(default_factory=set)
+    late_edits: dict[int, str] = field(default_factory=dict)
+    delivered_batches: tuple = ()
+    delivered_text: str = ""
+    pending_late_tickets: set[int] = field(default_factory=set)
+    repair_results: tuple = ()
+    recovered_segments: dict[int, str] = field(default_factory=dict)
+    mic_interrupted: bool = False
     queued_at: dict[int, float] = field(default_factory=dict)
     segment_counter: int = 0
     segment_mode: str = "current"
@@ -342,6 +368,7 @@ class Session:
     batch_cfg: dict = field(default_factory=dict)
     batch_delivery: str = "session"
     batch_delivery_state: str = ""
+    batch_delivery_reason: str = ""
     batch_stop_at: float = 0.0
 
     def asr_prior(self):
@@ -379,6 +406,7 @@ class FailedAudio:
     session: Session
     reason: str
     timestamp: float = field(default_factory=time.monotonic)
+    ordinal: int | None = None
 
 
 def _watch_requires_save(previous, current, record_groups=()):
@@ -399,7 +427,7 @@ def _watch_requires_save(previous, current, record_groups=()):
     return not (chord_down and newly <= allowed)
 
 
-def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event, record_groups=()) -> None:
+def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event, record_groups=(), ignore_scroll=False, ignore_mouse=False) -> None:
     """Detect intervening input while waiting for the final transcript."""
     display = X11.XOpenDisplay(None)
     if not display:
@@ -452,8 +480,10 @@ def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event
                 ctypes.byref(win_y),
                 ctypes.byref(mask),
             )
-            # Button1Mask..Button5Mask (bits 8..12)
-            if mask.value & 0x1F00:
+            # Wheel events (buttons 4/5) do not move the insertion point.
+            # In paste-first late-replace mode, ignore mouse events entirely;
+            # window/focus guards still abort if a click moves focus away.
+            if not ignore_mouse and (mask.value & (0x0700 if ignore_scroll else 0x1F00)):
                 cancel_event.set()
                 return
             stop_event.wait(0.025)
@@ -572,6 +602,7 @@ class SpeechSegmenter:
         self.pre_roll_voice: deque[bool] = deque(maxlen=40)
         self.pre_roll_prior: deque[bool] = deque(maxlen=40)
         self.last_emitted_prior_bytes = 0
+        self.last_trimmed_frames = 0
         self.recent: deque[bool] = deque(maxlen=5)
         self.reset()
 
@@ -623,6 +654,7 @@ class SpeechSegmenter:
 
     def _emit(self, trim_keep_ms: int = 0, final: bool = False) -> bytes:
         self.last_emitted_prior_bytes = 0
+        self.last_trimmed_frames = 0
         if self.in_voice and (len(self.frames) >= self.min_bytes or final):
             # An unconfirmed two-frame continuation is permitted only at manual
             # finalization, not as a stand-alone automatic segment.
@@ -636,6 +668,7 @@ class SpeechSegmenter:
                     len(pcm) // 2 * 2, int((self.silence_ms - trim_keep_ms) / 1000 * SAMPLE_RATE * 2)
                 )
                 pcm = pcm[: len(pcm) - trim]
+                self.last_trimmed_frames = trim // FRAME_BYTES
             self.last_emitted_prior_bytes = min(len(pcm), self._frames_prior_bytes)
             return pcm
         if not self.in_voice and sum(self.pre_roll_voice) >= 3:
@@ -677,9 +710,9 @@ class AudioRecorder:
         self._session_end_seq = 0
         self._capturing = False
         self._closed = False
-        # During explicit recording only, retain a rolling candidate until the
-        # very first segment is queued. Never auto-submit noise missed by VAD.
-        self._no_segment_frames = deque(maxlen=int(MAX_SEGMENT_SECONDS * 1000 / FRAME_MS))
+        self._tape = CaptureTape()
+        self._replay = None
+        self._reconnects = 0
         self._capture_frames = 0
         self._capture_voice_frames = 0
         self._capture_segments = 0
@@ -732,7 +765,8 @@ class AudioRecorder:
                 self.segmenter.pre_roll_voice.append(False)
                 self.segmenter.pre_roll_prior.append(True)
             self.voice_started = False
-            self._no_segment_frames.clear()
+            self._tape = CaptureTape()
+            self._reconnects = 0
             self._capture_frames = self._capture_voice_frames = self._capture_segments = 0
             self._capturing = True
 
@@ -749,12 +783,16 @@ class AudioRecorder:
             return
         fd = stdout.fileno()
         buf = bytearray()
+        last_data = time.monotonic()
         while not stop_event.is_set():
             try:
                 ready, _, _ = select.select([fd], [], [], 0.5)
             except OSError:
                 break
             if not ready:
+                # parec sends frames continuously, including digital silence.
+                if self._capturing and time.monotonic() - last_data >= 2.0:
+                    break
                 continue
             try:
                 data = os.read(fd, FRAME_BYTES * 4)
@@ -762,6 +800,7 @@ class AudioRecorder:
                 break
             if not data:
                 break
+            last_data = time.monotonic()
             buf.extend(data)
             while len(buf) >= FRAME_BYTES:
                 chunk = bytes(buf[:FRAME_BYTES])
@@ -777,8 +816,34 @@ class AudioRecorder:
                     noise_rms = noise_rms * 0.985 + min(rms, 0.015) * 0.015
                 self._handle_frame(chunk, voice, min(1.0, rms / 0.11))
         with self._lock:
-            if self.process is process and not self._closed:
-                print("[dictation] 警告：常驻麦克风流意外断开，下次按键时将自动重建", flush=True)
+            if self.process is not process or self._closed or stop_event.is_set():
+                return
+            self.process = None
+            self._ring.clear()
+            session = self.target_window if self._capturing else None
+            if isinstance(session, Session):
+                session.mic_interrupted = True
+            print("[dictation] 麦克风流意外断开", flush=True)
+        if process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=1)
+            except ProcessLookupError:
+                pass
+        while session is not None and not stop_event.wait(.2):
+            with self._lock:
+                if (not self._capturing or self.target_window is not session or self._closed
+                        or self.process is not None or self._reconnects >= 3):
+                    return
+                self._reconnects += 1
+                try:
+                    self.ensure_running()
+                    return
+                except OSError:
+                    print("[dictation] 麦克风重新连接失败", flush=True)
 
     def _handle_frame(self, chunk: bytes, voice: bool, level: float) -> None:
         with self._lock:
@@ -788,25 +853,42 @@ class AudioRecorder:
             if self._capturing and not self._closed:
                 self._capture_frames += 1
                 self._capture_voice_frames += int(voice)
-                if not self.voice_started:
-                    self._no_segment_frames.append(chunk)
+                self._tape.append(chunk)
                 segment = self.segmenter.feed(chunk, voice)
                 if segment:
-                    self.voice_started = True
-                    self._no_segment_frames.clear()
-                    self._capture_segments += 1
-                    self.cut_id += 1
-                    self._mark_training_trim(segment)
-                    self.out_queue.put((segment, self.target_window))
+                    self._queue_segment(segment)
+                elif not self.segmenter.in_voice and self._tape.end - self._tape.cursor >= MAX_FRAMES + self.SEED_FRAMES:
+                    # Leave the entire pre-roll for a future normal onset.
+                    for pcm, span in self._tape.gaps_until(self._tape.end - self.SEED_FRAMES):
+                        self._queue_pcm(pcm, span, 0)
 
-    def _mark_training_trim(self, pcm):
+    def _queue_segment(self, segment):
+        prior = self.segmenter.last_emitted_prior_bytes
+        for pcm, span in self._tape.accept(segment, prior, self.segmenter.last_trimmed_frames):
+            self._queue_pcm(pcm, span, 0 if span.rescued else prior)
+
+    def _queue_pcm(self, pcm, span, prior):
+        self.voice_started = True
+        self._capture_segments += 1
+        self.cut_id += 1
         if isinstance(self.target_window, Session):
             with self.target_window.training_lock:
-                self.target_window.training_trim[id(pcm)] = self.segmenter.last_emitted_prior_bytes
+                self.target_window.training_trim[id(pcm)] = prior
+                self.target_window.audio_spans[id(pcm)] = span
                 self.target_window.segment_counter += 1
                 self.target_window.training_order[id(pcm)] = self.target_window.segment_counter
                 self.target_window.queued_at[id(pcm)] = time.monotonic()
                 self.target_window.training_pending += 1
+        self.out_queue.put((pcm, self.target_window))
+
+    def replay(self, clear=False):
+        with self._lock:
+            if self._replay:
+                until, session, tape = self._replay
+                if clear or time.monotonic() >= until or session.cancelled.is_set():
+                    self._replay = None
+                else:
+                    return tape
 
     def preview(self):
         with self._lock:
@@ -819,27 +901,32 @@ class AudioRecorder:
             self._session_end_seq = self._seq
             if not self._capturing:
                 self.segmenter.reset()
-                self._no_segment_frames.clear()
+                if discard:
+                    self.replay()
                 return None
             self._capturing = False
             tail = b"" if discard else self.segmenter.flush(final=True)
             self.segmenter.reset()
             self.cut_id += 1
             if tail:
-                self._capture_segments += 1
-                self._mark_training_trim(tail)
-                self.out_queue.put((tail, self.target_window))
-            # An entire explicit recording can miss the VAD threshold. Keep
-            # only the final bounded window for user-requested manual recovery.
-            # If a segment has already been emitted, do not retain any duplicate.
-            fallback = b"" if discard or self._capture_segments else b"".join(self._no_segment_frames)
+                self._queue_segment(tail)
+            tape, self._tape = self._tape, CaptureTape()
+            if not discard:
+                for pcm, span in tape.gaps_until(tape.end):
+                    self._queue_pcm(pcm, span, 0)
+                if tape.pcm and isinstance(self.target_window, Session):
+                    self._replay = (time.monotonic()+FAILED_AUDIO_TTL, self.target_window, tape)
+            fallback = b"" if discard or self._capture_segments else tape.pcm
             report = {"captured_ms": self._capture_frames * FRAME_MS,
                       "vad_voice_ms": self._capture_voice_frames * FRAME_MS,
                       "queued_segments": self._capture_segments,
+                      "submitted_ms": tape.submitted * FRAME_MS,
+                      "rescued_segments": tape.rescued,
+                      "replay_start_ms": tape.base * FRAME_MS,
+                      "reconnects": self._reconnects,
                       "stream_running": self.running,
                       "fallback_ms": len(fallback) * 1000 // (2 * SAMPLE_RATE),
                       "discarded": bool(discard)}
-            self._no_segment_frames.clear()
             return fallback, report
 
     def stop(self, discard: bool = False) -> None:
@@ -853,7 +940,9 @@ class AudioRecorder:
             self._capturing = False
             self._session_end_seq = self._seq
             self.segmenter.reset()
-            self._no_segment_frames.clear()
+            self._tape = CaptureTape()
+            self._replay = None
+            self._ring.clear()
             self.stop_event.set()
             process = self.process
             thread = self.thread
@@ -1085,7 +1174,9 @@ class ASRClient:
                 self.shutdown()
 
     def retry_final(self, pcm16: bytes) -> str:
-        """One bounded retry on our already loaded server, no model restart or cloud."""
+        """Retry locally. Only replace a child we know has exited."""
+        if not self._closed and self.process is not None and self.process.poll() is not None:
+            self.ensure_ready()
         if self._closed or not self._matches(self.health()):
             raise RuntimeError("ASR retry worker unavailable")
         return self._decode(pcm16, "", timeout=15)
@@ -1140,18 +1231,22 @@ class Bubble(Gtk.Window):
 
     COLORS = {
         "idle": (0.20, 0.85, 0.76),
+        "saved": (1.0, 0.73, 0.18),
         "warming": (0.95, 0.72, 0.28),
         "listening": (1.0, 0.38, 0.30),
         "processing": (0.42, 0.70, 1.0),
+        "polishing": (0.72, 0.50, 1.0),
         "success": (0.40, 0.92, 0.55),
         "error": (1.0, 0.30, 0.38),
     }
 
     TOOLTIPS = {
         "idle": "语音输入已就绪 · 按 Ctrl+Alt 或点一下悬浮球开始说话",
+        "saved": "有未自动输入的文稿 · 右键复制",
         "warming": "正在将 ASR 加载到显卡…",
         "listening": "正在聆听 · 停顿自动成段输入 · 再按 Ctrl+Alt 结束 · Esc 取消",
         "processing": "正在识别剩余片段…",
+        "polishing": "润色中 · 等待大模型优化文稿…",
         "success": "文字已输入",
         "error": "发生错误 · 右键查看",
     }
@@ -1260,7 +1355,7 @@ class Bubble(Gtk.Window):
         context.set_line_cap(1)  # cairo.LINE_CAP_ROUND
         context.set_line_join(1)
         context.set_source_rgba(*color, 0.96)
-        if self.state == "idle":
+        if self.state in {"idle", "saved"}:
             context.set_line_width(2.3)
             context.rectangle(center - 5, center - 11, 10, 17)
             context.stroke()
@@ -1281,9 +1376,9 @@ class Bubble(Gtk.Window):
                 context.move_to(x, center - height / 2)
                 context.line_to(x, center + height / 2)
                 context.stroke()
-        elif self.state in {"warming", "processing"}:
+        elif self.state in {"warming", "processing", "polishing"}:
             context.set_line_width(3.0)
-            start = self.phase if self.state == "processing" else -self.phase * 0.65
+            start = self.phase if self.state in {"processing", "polishing"} else -self.phase * 0.65
             context.arc(center, center, 11, start, start + math.pi * 1.35)
             context.stroke()
             dot_x = center + math.cos(start) * 11
@@ -1302,6 +1397,10 @@ class Bubble(Gtk.Window):
             context.line_to(center, center + 3)
             context.stroke()
             context.arc(center, center + 10, 1.8, 0, math.tau)
+            context.fill()
+        if self.state == "saved":
+            context.arc(center + 20, center - 20, 7, 0, math.tau)
+            context.set_source_rgba(*color, 1)
             context.fill()
         return False
 
@@ -1535,13 +1634,13 @@ class DictationApplication:
         recording_locks: tuple = (),
     ) -> None:
         self.silence_ms = silence_ms
-        self._recording_defaults = {"silence_ms": silence_ms, "drain_ms": 450,
+        self._recording_defaults = {"silence_ms": silence_ms, "drain_ms": 650,
                                     "asr_idle_seconds": asr_idle_seconds, "asr_device": device,
                                     "asr_model_path":str(model_path.expanduser().resolve()),"asr_model_locked":model_locked,"locks":recording_locks}
         self._asr_model_pref_seen=None
         self._requested_asr_model=model_path.expanduser().resolve()
         self._model_warning=""
-        self.drain_ms = 450
+        self.drain_ms = 650
         self.asr_idle_seconds = max(0, asr_idle_seconds)
         self.prefs = PrefsStore(prefs_path)
         self.polisher = LLMPolisher()
@@ -1588,11 +1687,13 @@ class DictationApplication:
         self._apply_recording_settings()
         from dictation_learning import Learner
         # Learning data stays local and private, separate from all live settings.
+        # Use evidence-based ordering directly rather than requiring the legacy 1235/1240 server.
         self.learner = Learner(
             self.prefs.path.parent / "data" / "dictation-learning" / "state.json",
             text_history_path(), self.prefs,
             lambda: not self.closed and not self._asr_busy() and not self._asr_unloading
-            and not self._batch_finalizing())
+            and not self._batch_finalizing(),
+            ranker=None)
         from dictation_training_data import Collector,Dataset,dataset_from_config,StorageError
         try:
             self.corpus=Collector(dataset_from_config(self.prefs.get().get("corpus"),self.prefs.path.parent))
@@ -1605,6 +1706,7 @@ class DictationApplication:
 
     def start(self) -> None:
         files = ["dictation.py", "dictation_final.py", "dictation_settings.py", "dictation_devices.py", "dictation_polish.py", "dictation_learning.py", "dictation_learning_ui.py", "dictation_training_data.py", "dictation_training_ui.py", "dictation_menu_preview.py", "dictation_history_hotkeys.py", "dictation_model_config.py", "dictation_endpoint_ui.py", "dictation_clipboard.py", "dictation_device_ui.py", "dictation_corpus_storage_ui.py", "dictation_context.py", "dictation_batch.py", "dictation_prelabel.py", "workers/asr_hf.py", "workers/asr_decode.py", "workers/asr_personal_adapter.py"]
+        files.extend(("slash_paths.py", "dictation_capture.py"))
         build = hashlib.sha256(b"".join((ROOT_DIR / f).read_bytes() for f in files)).hexdigest()[:12]
         print(f"[dictation] build={build} pid={os.getpid()} mode={self.asr.device}", flush=True)
         self.bubble.show_all()
@@ -1670,6 +1772,7 @@ class DictationApplication:
         if self.closed:
             return False
         self._prune_failed_audio()
+        self.recorder.replay()  # expire the last explicit recording even if idle
         if self._asr_busy() or self._asr_unloading or self._settings_open:
             return True
         self._apply_recording_settings()
@@ -1848,7 +1951,8 @@ class DictationApplication:
         if mode == "batch":
             self.session.batch = BatchSession(llm_cfg.get("batch_chars", 160))
             self.session.batch_cfg = llm_cfg
-            self.session.batch_delivery = "copy" if llm_cfg.get("batch_delivery") == "copy" else "session"
+            delivery = llm_cfg.get("batch_delivery")
+            self.session.batch_delivery = delivery if delivery in ("copy", "paste") else "session"
             self._batch_register(self.session)
         self._preview_key = None
         self.banner.preview = ""
@@ -1873,7 +1977,9 @@ class DictationApplication:
         else:
             self.bubble.set_state("listening")
         self.session.title = self.x11.title(self.target_window)
-        if self.session.segment_mode in ("pair", "batch"):
+        # Paste-first has no live dispatch. Arm the edit guard at STOP so
+        # navigating during dictation or clicking the bubble cannot veto it.
+        if self.session.segment_mode in ("pair", "batch") and self.session.batch_delivery != "paste":
             self._start_input_watch(self.session)
         self.banner.show_status("listening", 0)
         if mode != "batch":
@@ -1910,6 +2016,7 @@ class DictationApplication:
             if getattr(self, "_recovery_inflight", False):
                 self._recovery_cancel.set()
                 self._failed_audio.clear()
+                self.recorder.replay(clear=True)
                 self.bubble.set_state("idle", "已取消重试，已清除缓存音频")
                 return
             had_pending_stop = self._pending_stop_active
@@ -1939,7 +2046,9 @@ class DictationApplication:
         session.watch_started = True
         groups = getattr(getattr(self, "hotkey", None), "_record_groups", ())
         threading.Thread(
-            target=_watch_user_input, args=(session.edited, session.watch_stop, groups),
+            target=_watch_user_input, args=(session.edited, session.watch_stop, groups,
+                                            session.batch_delivery == "paste",
+                                            session.batch_delivery == "paste"),
             name="dictation-watch", daemon=True,
         ).start()
 
@@ -1985,15 +2094,22 @@ class DictationApplication:
         pcm, report = captured
         if session.cancelled.is_set() or report["discarded"] or self.closed:
             return
+        if not report["stream_running"] or session.mic_interrupted:
+            session.mic_interrupted = True
+            session.review.mark_incomplete()
+            session.capture_outcome = "mic_interrupted"
         if not report["queued_segments"]:
             if not report["captured_ms"]:
                 session.capture_outcome = "no_mic_frames"
                 self._remember_failed_audio(session, b"", "no_mic_frames")
-            elif pcm_stats(pcm)["digital_silence"]:
+            elif not np.frombuffer(pcm, "<i2").any():
                 session.capture_outcome = "no_sound"
             else:
                 session.capture_outcome = "vad_no_segment"
-                self._remember_failed_audio(session, pcm, "vad_no_segment")
+                # Long sessions stay available through the complete replay
+                # action. Do not submit an oversized request to the worker.
+                self._remember_failed_audio(session, bytes(pcm) if len(pcm) <= MAX_FRAMES*FRAME_BYTES
+                                            else b"", "vad_no_segment")
         self._log_asr_event(session.capture_outcome or "capture_complete", report)
 
     def _set_processing_ui_safe(self, session) -> bool:
@@ -2095,27 +2211,57 @@ class DictationApplication:
                 "uncertain": "本次文稿输入未确认 · 核对后再决定是否手动粘贴",
             }
             msg = messages[state]
+            if state == "saved":
+                why = {
+                    "intervening_input": "停止后有新输入",
+                    "active_window_changed": "窗口已切换",
+                    "focus_changed": "输入焦点已切换",
+                    "clipboard_protected": "剪贴板保护",
+                    "clipboard_changed": "剪贴板已变化",
+                    "clipboard_payload_unverified": "剪贴板校验失败",
+                    "batch_copy_only": "仅复制模式",
+                }.get(session.batch_delivery_reason, "未能自动粘贴")
+                labels = getattr(getattr(self, "hotkey", None), "history_labels", ())
+                shortcut = labels[0] if labels else ""
+                how = f"按 {shortcut} 复制" if shortcut else "右键复制待送达部分"
+                msg = f"{why} · 已暂存 {len(session.draft)} 字 · {how}"
             if self.error_count:
-                msg += f" · {self.error_count} 段识别未完成，勿视为完整"
+                msg += f" · {self.error_count} 段未识别，右键可重试"
+            if session.mic_interrupted:
+                msg += " · 麦克风曾断开，可能漏音"
             self.banner.preview = msg
             # XTest attempts and normal manual retention are not verified
             # successes or recognition errors; present a neutral outcome.
-            self.banner.show_status("error" if self.error_count else "notice", 0)
-            self.bubble.set_state("error" if self.error_count else "idle", msg)
-            GLib.timeout_add(2200, self._finish_banner_and_idle, session)
+            warning = self.error_count or session.mic_interrupted
+            polishing = (
+                not warning
+                and state == "attempted"
+                and session.batch_delivery == "paste"
+                and bool(session.pending_late_tickets)
+                and not session.edited.is_set()
+            )
+            self.banner.show_status("error" if warning else "notice", 0)
+            if polishing:
+                self.banner.preview = "已贴本地稿 · 润色中…"
+                self.bubble.set_state("polishing", "已贴本地稿 · 润色中…")
+            else:
+                self.bubble.set_state("error" if warning else "saved" if state == "saved" else "idle", msg)
+                GLib.timeout_add(5500 if state == "saved" or warning else 2200, self._finish_banner_and_idle, session)
             return False
-        if session.draft or self.pending_text or self.error_count or session.capture_outcome == "no_sound":
+        if session.draft or self.pending_text or self.error_count or session.capture_outcome == "no_sound" or session.mic_interrupted:
             if session.uncertain_delivery:
                 msg = "有粘贴未确认 · 请核对目标窗口，右键复制本次全文；不要重复输入"
                 if self.pending_text:
                     msg += " · 后续未发送文字可单独取回"
+            elif session.mic_interrupted:
+                msg = "麦克风曾断开，可能漏音 · 请检查输入设备"
             elif self.error_count:
                 retained = sum(x.session is session for x in self._prune_failed_audio())
                 if session.capture_outcome == "no_mic_frames":
                     msg = "未采集到声音帧 · 请检查麦克风"
                 elif session.capture_outcome == "vad_no_segment":
                     msg = "未切出语音段"
-                    msg += " · 右键重试缓存（最多25秒、仅内存2分钟）" if retained else " · 请查看日志"
+                    msg += " · 右键重新识别上次录音（仅内存2分钟）"
                 else:
                     msg = f"{self.error_count} 段识别未完成"
                     msg += f" · 右键重试 {retained} 段（仅内存2分钟）" if retained else " · 请查看日志"
@@ -2251,15 +2397,17 @@ class DictationApplication:
                                   if now - x.timestamp < FAILED_AUDIO_TTL and not x.session.cancelled.is_set()]
             return tuple(self._failed_audio)
 
-    def _remember_failed_audio(self, session, pcm, reason):
+    def _remember_failed_audio(self, session, pcm, reason, ordinal=None):
         with self._stop_lock:
             if self.closed or session.cancelled.is_set():
                 return False
             if session is self.session:
                 self.error_count += 1
+            if ordinal is not None:
+                session.missing_segments.add(ordinal)
             self._prune_failed_audio()
             if pcm and not len(pcm) % 2 and len(pcm) <= FAILED_AUDIO_MAX_BYTES and not pcm_stats(pcm)["digital_silence"]:
-                self._failed_audio.append(FailedAudio(pcm, session, reason))
+                self._failed_audio.append(FailedAudio(pcm, session, reason, ordinal=ordinal))
                 while (len(self._failed_audio) > FAILED_AUDIO_MAX_SEGMENTS
                        or sum(len(x.pcm) for x in self._failed_audio) > FAILED_AUDIO_MAX_BYTES):
                     self._failed_audio.pop(0)
@@ -2280,6 +2428,66 @@ class DictationApplication:
         threading.Thread(target=self._recover_failed_audio, args=(entries,),
                          name="dictation-recover", daemon=True).start()
         return True
+
+    def _retry_last_recording(self):
+        if (self.closed or self._asr_busy() or self._batch_finalizing()
+                or self._asr_unloading or self._settings_open):
+            return False
+        tape = self.recorder.replay()
+        if not tape:
+            self._set_tooltip_safe("录音缓存已过期")
+            return False
+        self._recovery_cancel.clear()
+        self._recovery_inflight = True
+        self.bubble.set_state("processing", "正在本机重新识别录音 · Esc 取消")
+        threading.Thread(target=self._decode_recording, args=(tape,),
+                         name="dictation-full-replay", daemon=True).start()
+        return True
+
+    def _decode_recording(self, tape):
+        # A second opinion on the *continuous* PCM, independent of primary
+        # segmentation, vocabulary, external editing, corpus and automatic paste.
+        parts = []
+        completed = False
+        has_text = False
+        try:
+            with self.asr_lock:
+                if self.closed or self._recovery_cancel.is_set():
+                    return
+                self.asr.ensure_ready()
+                self.asr_ready = True
+                for i, pcm in enumerate(split_pcm(tape.pcm), 1):
+                    if self.closed or self._recovery_cancel.is_set():
+                        return
+                    if not np.frombuffer(pcm, "<i2").any():
+                        continue
+                    try:
+                        text = self.asr.retry_final(boosted(pcm)).strip()
+                        if text and not echoes_terms(text, []):
+                            parts.append(text)
+                            has_text = True
+                        else:
+                            parts.append(f"【第{i}段无文字】")
+                    except Exception as exc:
+                        self._log_asr_event("replay_"+exception_reason(exc), {}, segment=i)
+                        parts.append(f"【第{i}段未识别】")
+                    self.last_asr_activity = time.monotonic()
+                completed = has_text
+        except Exception as exc:
+            self._log_asr_event("replay_"+exception_reason(exc), {})
+        finally:
+            GLib.idle_add(self._finish_replay, join_batch_text(parts) if completed else "", bool(tape.base))
+
+    def _finish_replay(self, text, partial):
+        self._recovery_inflight = False
+        if self.closed or self._recovery_cancel.is_set():
+            return False
+        if text:
+            self._recovered_text = ("【仅含最近一小时】" if partial else "") + text
+            self.bubble.set_state("success", "本地重识别完成 · 右键复制恢复文字")
+        else:
+            self.bubble.set_state("error", "未取得新文字，原结果仍可复制")
+        return False
 
     def _recover_failed_audio(self, entries):
         recovered = []
@@ -2321,13 +2529,21 @@ class DictationApplication:
                 return False
             self._prune_failed_audio()
             texts = []
+            repaired = {}
             for item, text in recovered:
                 if item in self._failed_audio and not item.session.cancelled.is_set():
                     self._failed_audio.remove(item)
-                    texts.append(text)
+                    if item.ordinal and item.session.batch is not None:
+                        item.session.recovered_segments[item.ordinal] = text
+                        repaired[item.session.training_id] = item.session
+                    else:
+                        texts.append(text)
+            for session in repaired.values():
+                texts.append(ordered_draft(session.repair_results, session.segment_counter,
+                                           session.missing_segments, session.recovered_segments))
             self._prune_failed_audio()
             if texts:
-                self._recovered_text = "\n".join(filter(None, [self._recovered_text, *texts]))
+                self._recovered_text = "\n".join(texts)
                 self.bubble.set_state("success", f"恢复 {len(texts)} 段 · 右键复制恢复文字（请核对顺序）")
             else:
                 self.bubble.set_state("error", "重试未得到文字 · 右键查看仍保留的音频")
@@ -2337,7 +2553,8 @@ class DictationApplication:
         with self._stop_lock:
             self._recovery_cancel.set()
             self._failed_audio.clear()
-        self._set_tooltip_safe("已清除未识别音频缓存")
+            self.recorder.replay(clear=True)
+        self._set_tooltip_safe("已清除本地重试录音")
 
     def _copy_recovered(self):
         self._before_explicit_copy()
@@ -2366,6 +2583,7 @@ class DictationApplication:
             with session.training_lock:
                 train_trim = session.training_trim.pop(id(pcm), None)
                 ordinal = session.training_order.pop(id(pcm), None)
+                span = session.audio_spans.pop(id(pcm), None)
                 queued_at = session.queued_at.pop(id(pcm), time.monotonic())
             queue_wait_ms = int((time.monotonic() - queued_at) * 1000)
             try:
@@ -2385,8 +2603,11 @@ class DictationApplication:
                         continue
                     start = time.monotonic()
                     asr_lock_wait_ms = int((start - lock_started) * 1000)
-                    recognized = recognize_final(self.asr, pcm, ctx, hints, prior,
-                                                 lambda: self.closed or session.cancelled.is_set())
+                    rescued = bool(span and span.rescued)
+                    recognized = recognize_final(self.asr, boosted(pcm) if rescued else pcm,
+                                                 "" if rescued else ctx, hints, prior,
+                                                 lambda: self.closed or session.cancelled.is_set(),
+                                                 repair=True)
                     raw = recognized.text
                     if raw:
                         self.asr_ready = True
@@ -2394,11 +2615,18 @@ class DictationApplication:
                         self.last_asr_activity = time.monotonic()
                     asr_ms = int((time.monotonic() - start) * 1000)
                 self._log_asr_event(recognized.outcome, recognized.stats, attempts=recognized.attempts,
+                                    segment=ordinal, rescued=rescued,
+                                    start_ms=span.start*FRAME_MS if span else None,
+                                    end_ms=span.end*FRAME_MS if span else None,
                                     first_outcome=recognized.first_outcome, asr_ms=asr_ms)
                 if recognized.outcome != "ok":
-                    if recognized.outcome not in {"cancelled", "digital_silence"}:
+                    # An extra high-gain gap scan returning empty_text twice is
+                    # background noise, not a missing spoken segment.
+                    if (recognized.outcome == "digital_silence" or (rescued and recognized.outcome == "empty")) and ordinal is not None:
+                        session.silent_segments.add(ordinal)
+                    elif recognized.outcome not in {"cancelled", "digital_silence"}:
                         session.review.mark_incomplete()
-                        self._remember_failed_audio(session, pcm, recognized.outcome)
+                        self._remember_failed_audio(session, pcm, recognized.outcome, ordinal)
                     continue
                 if session.cancelled.is_set() or self.closed:
                     continue
@@ -2408,7 +2636,7 @@ class DictationApplication:
                 if not local:
                     self._log_asr_event("empty_after_cleanup", recognized.stats)
                     session.review.mark_incomplete()
-                    self._remember_failed_audio(session, pcm, "empty_after_cleanup")
+                    self._remember_failed_audio(session, pcm, "empty_after_cleanup", ordinal)
                     continue
                 stage = "postprocess"
                 GLib.idle_add(self._preview, session, local)
@@ -2437,10 +2665,11 @@ class DictationApplication:
                 self._log_asr_event(reason, pcm_stats(pcm), stage=stage)
                 if not ownership_transferred and stage in {"asr", "postprocess"}:
                     session.review.mark_incomplete()
-                    self._remember_failed_audio(session, pcm, reason)
+                    self._remember_failed_audio(session, pcm, reason, ordinal)
             finally:
                 if not ownership_transferred and train_trim is not None:
                     self._maybe_finish_training_session(session, consumed=True)
+                work = pcm = None
                 self.segments.task_done()
 
     def _init_batch_runtime(self):
@@ -2449,6 +2678,8 @@ class DictationApplication:
         self._batch_lock = threading.RLock()
         # At most one unresolved network call, including a late timed-out call.
         self._batch_slot = threading.BoundedSemaphore(1)
+        self._batch_timeouts = 0
+        self._batch_retry_at = 0.0
 
     def _batch_register(self, session):
         with self._batch_lock:
@@ -2513,7 +2744,7 @@ class DictationApplication:
             self._resolve_batch_result(session, BatchResult(job, job.local, "off"))
         else:
             try:
-                self._batch_queue.put_nowait((session, job))
+                self._batch_queue.put_nowait((session, job, session.batch_cfg))
             except queue.Full:
                 self._resolve_batch_result(session, BatchResult(job, job.local, "queue_full"))
         self._maybe_complete_batch(session)
@@ -2521,9 +2752,8 @@ class DictationApplication:
     def _resolve_batch_result(self, session, result):
         return session.batch.resolve(result)
 
-    def _polish_character_batch(self, session, job):
+    def _polish_character_batch(self, session, job, cfg):
         text = job.local
-        cfg = session.batch_cfg
         cancelled = lambda: self.closed or session.cancelled.is_set() or session is not self.session
         if cancelled():
             return BatchResult(job, text, "older_or_cancelled")
@@ -2575,28 +2805,56 @@ class DictationApplication:
     def _batch_polish_loop(self):
         while not self.closed:
             try:
-                session, job = self._batch_queue.get(timeout=.2)
+                session, job, cfg = self._batch_queue.get(timeout=.2)
             except queue.Empty:
                 continue
             try:
                 if not session.cancelled.is_set():
                     try:
-                        result = self._polish_character_batch(session, job)
+                        if session.batch_delivery == "paste" and time.monotonic() < self._batch_retry_at:
+                            result = BatchResult(job, job.local, "cooldown")
+                        else:
+                            result = self._polish_character_batch(session, job, cfg)
+                        if session.batch_delivery == "paste":
+                            if result.status == "timeout":
+                                self._batch_timeouts += 1
+                                if self._batch_timeouts >= 2:
+                                    self._batch_retry_at = time.monotonic() + 60
+                                    self._batch_timeouts = 0
+                            elif result.status in ("ok", "guarded", "failed"):
+                                self._batch_timeouts = 0
                     except Exception:
                         result = BatchResult(job, job.local, "failed")
-                    if self._resolve_batch_result(session, result):
+                    accepted = self._resolve_batch_result(session, result)
+                    if not accepted and session.batch_delivery == "paste":
+                        stop_watch = False
+                        should_replace = False
+                        with session.batch.lock:
+                            if not session.cancelled.is_set():
+                                session.pending_late_tickets.discard(job.ticket)
+                                if result.status == "ok" and result.text != job.local:
+                                    session.late_edits[job.ticket] = result.text
+                                    should_replace = True
+                                stop_watch = not session.pending_late_tickets
+                        if should_replace:
+                            GLib.idle_add(self._apply_late_batch_edit, session, stop_watch)
+                        elif stop_watch:
+                            session.watch_stop.set()
+                            GLib.idle_add(self._finish_banner_and_idle, session)
+                    if accepted or session.batch_delivery == "paste":
                         self._log_asr_event("batch_polish_terminal", {}, ticket=job.ticket,
                                             source_segments=len(job.pieces), text_chars=len(job.local),
                                             polish_status=result.status, polish_ms=result.ms)
                     self._maybe_complete_batch(session)
             finally:
                 self._batch_queue.task_done()
+                session = job = cfg = result = None
 
     def _maybe_complete_batch(self, session):
         if self.closed or session.cancelled.is_set():
             self._release_batch(session)
             return
-        ready = session.batch.take_ready()
+        ready = session.batch.take_ready(allow_local=session.batch_delivery == "paste")
         if ready is not None:
             GLib.idle_add(self._deliver_batch_session, session, ready)
 
@@ -2613,7 +2871,19 @@ class DictationApplication:
         if self.closed or session.cancelled.is_set():
             self._release_batch(session)
             return False
-        text = join_batch_text(r.text for r in results)
+        covered = {p.ordinal for r in results for p in r.job.pieces}
+        gaps = set(range(1, session.segment_counter+1)) - covered - session.silent_segments
+        if session is self.session:
+            self.error_count += len(gaps - session.missing_segments)
+        session.missing_segments.update(gaps)
+        text = ordered_draft(results, session.segment_counter, session.missing_segments,
+                             include_placeholders=False)
+        if session.batch_delivery == "paste" and any(r.status == "background" for r in results):
+            session.delivered_batches = tuple(results)
+            with session.batch.lock:
+                session.pending_late_tickets = {r.job.ticket for r in results if r.status == "background"}
+        if session.missing_segments:
+            session.repair_results = tuple(results)
         if text and session is self.session:
             self.last_text = text
             self._last_text_batch = True
@@ -2643,6 +2913,15 @@ class DictationApplication:
             state = "empty"
         dispatched_at = time.monotonic()
         session.batch_delivery_state = state
+        session.batch_delivery_reason = delivery.get("reason", "no_text")
+        if state == "attempted":
+            session.delivered_text = text
+        keep_watch_for_late = (
+            session.batch_delivery == "paste"
+            and state == "attempted"
+            and bool(session.pending_late_tickets)
+            and not session.edited.is_set()
+        )
         self._log_asr_event("batch_session_" + state, {}, batches=len(results),
                             source_segments=sum(len(r.job.pieces) for r in results),
                             reason=delivery.get("reason", "no_text"), text_chars=len(text),
@@ -2661,7 +2940,7 @@ class DictationApplication:
                         append_history(
                             r.job.raw, r.job.local, r.text if state == "sent" else "",
                             r.status, r.ms, r.job.pieces[0].win,
-                            delivery=state, candidate=r.text,
+                            delivery=state, candidate=r.text, persist_enabled=True,
                             source_parts=[{"ordinal": piece.ordinal, "raw_offset": piece.source_offset,
                                            "raw_chars": len(piece.raw), "local_chars": len(piece.local)}
                                           for piece in r.job.pieces],
@@ -2670,13 +2949,107 @@ class DictationApplication:
                     self.corpus.finalize_delivery(session, state)
                 self._end_training_session(session)
             finally:
-                session.watch_stop.set()
+                if not keep_watch_for_late:
+                    session.watch_stop.set()
                 session.batch.release_payload()
                 session.batch_cfg = {}
                 self._release_batch(session)
                 GLib.idle_add(self._on_session_finished, session)
         threading.Thread(target=settle, name="dictation-batch-finalize", daemon=True).start()
         return False
+
+    def _apply_late_batch_edit(self, session, stop_watch=False):
+        """Replace an already-pasted local batch draft with a late LLM polish.
+
+        Mouse movement/clicks that keep focus are allowed; abort immediately on
+        keyboard input, active window change, or focus change.
+        """
+        reason = "skipped"
+        replaced = False
+        try:
+            if self.closed or session is not self.session or session.cancelled.is_set():
+                reason = "older_or_cancelled"
+                return False
+            if session.batch_delivery_state != "attempted" or not session.delivered_batches:
+                reason = "not_attempted"
+                return False
+            with session.batch.lock:
+                edits = session.late_edits.copy()
+            if not edits:
+                reason = "no_edits"
+                return False
+            revised_batches = tuple(
+                replace(r, text=edits.get(r.job.ticket, r.text))
+                for r in session.delivered_batches
+            )
+            revised = ordered_draft(
+                revised_batches, session.segment_counter, session.missing_segments,
+                include_placeholders=False,
+            )
+            if not revised or revised == session.delivered_text:
+                reason = "unchanged"
+                return False
+            if "\n" in revised or "\r" in revised or "\x00" in revised:
+                reason = "unsafe_chars"
+                return False
+            target = session.target
+            focus = session.focus
+
+            def valid():
+                return (not self.closed and session is self.session
+                        and not session.cancelled.is_set()
+                        and not session.edited.is_set()
+                        and bool(target) and self.x11.active_window() == target
+                        and (not focus or self.x11.focus() == focus))
+
+            if session.edited.is_set():
+                reason = "intervening_keyboard"
+                return False
+            if not target or self.x11.active_window() != target:
+                reason = "active_window_changed"
+                return False
+            if focus and self.x11.focus() != focus:
+                reason = "focus_changed"
+                return False
+            guard = getattr(self, "_clipboard_guard", None)
+            if guard is None:
+                guard = ClipboardGuard(GtkX11Clipboard(Gtk, Gdk, GLib))
+                self._clipboard_guard = guard
+            if not valid() or not guard.prepare(revised, valid, persistent=True, replace=True):
+                reason = guard.reason or "clipboard_prepare_failed"
+                return False
+            if not guard.verify_persistent(revised, valid) or not valid() or not guard.owns_pending():
+                reason = guard.reason or "clipboard_changed"
+                return False
+            guard.mark_dispatched()
+            if not self.x11.undo(target):
+                reason = "undo_failed"
+                return False
+            time.sleep(0.06)
+            if not valid():
+                reason = "aborted_after_undo"
+                return False
+            if not self.x11.paste(target):
+                reason = "paste_failed"
+                return False
+            session.delivered_text = revised
+            self.last_text = revised
+            self._last_text_batch = True
+            replaced = True
+            reason = "replaced"
+            self.banner.preview = "已用润色稿替换"
+            self.bubble.set_state("success", "已用润色稿替换")
+            GLib.timeout_add(1600, self._finish_banner_and_idle, session)
+            return False
+        except Exception as exc:
+            reason = "replace_exception_" + type(exc).__name__
+            return False
+        finally:
+            self._log_asr_event("batch_late_replace", {}, replaced=replaced, reason=reason)
+            if stop_watch:
+                session.watch_stop.set()
+                if not replaced:
+                    self._finish_banner_and_idle(session)
 
     def _process_pair(self, session, work, cfg):
         if session.cancelled.is_set():
@@ -2798,6 +3171,7 @@ class DictationApplication:
                             append_history(
                                 work.raw, work.local, final if state == "sent" else "",
                                 work.status, work.polish_ms, work.win, delivery=state, candidate=final,
+                                persist_enabled=True,
                             )
                         if work.trim is not None and getattr(self, "corpus", None):
                             # Each clip retains its source raw and PCM only.
@@ -2847,14 +3221,14 @@ class DictationApplication:
             try:
                 if session is not self.session:
                     reason = "older_session"
-                elif session.edited.is_set():
-                    reason = "intervening_input"
                 elif session.draft:
                     reason = "earlier_unsent_text"
                 elif not session.target or self.x11.active_window() != session.target:
                     reason = "active_window_changed"
                 elif session.focus and session.focus != self.x11.focus():
                     reason = "focus_changed"
+                elif session.edited.is_set():
+                    reason = "intervening_input"
                 else:
                     paste = self._paste_session_text if batch else self._paste_text
                     sent = paste(
@@ -3047,7 +3421,8 @@ class DictationApplication:
             return (not self.closed and self.x11.active_window() == target_window
                     and self.x11.focus() == focus and still_valid())
 
-        if not valid() or not guard.prepare(text, valid, persistent=True):
+        replace = self.session.batch_delivery == "paste"
+        if not valid() or not guard.prepare(text, valid, persistent=True, replace=replace):
             self._last_paste_reason = guard.reason or "intervening_input"
             return False
         if not guard.verify_persistent(text, valid) or not valid() or not guard.owns_pending():
@@ -3062,7 +3437,8 @@ class DictationApplication:
             attempted = False
         self._last_paste_reason = ("clipboard_paste_attempted_unverified" if attempted
                                    else "clipboard_delivery_unconfirmed")
-        print("[dictation] clipboard_session_attempt key_dispatch=" + str(int(bool(attempted))),
+        print("[dictation] clipboard_session_attempt key_dispatch=" + str(int(bool(attempted)))
+              + " replace=" + str(int(replace)),
               flush=True)
         return bool(attempted)
 
@@ -3116,6 +3492,10 @@ class DictationApplication:
         clip = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clip.set_text(text, -1)
         clip.store()
+        if self.session.unsent_parts and text == "".join(self.session.unsent_parts):
+            self.session.copied_draft = True
+            if self.bubble.state == "saved":
+                self.bubble.set_state("idle")
         self._set_tooltip_safe("已复制该次已识别文字 · 含曾尝试发送的文字，请核对后粘贴")
 
     def _copy_pending(self):
@@ -3160,12 +3540,14 @@ class DictationApplication:
         if self.pending_text:
             detail.append("有待取回文字 · 右键复制")
         if getattr(self.session, "batch", None) is not None:
-            if self.session.unsent_parts:
+            if self.session.unsent_parts and not self.session.copied_draft:
                 detail.append("本次待送达文稿 · 右键复制本次待送达部分")
             elif self.session.batch_delivery_state in ("attempted", "uncertain"):
                 detail.append("本次文稿已尝试输入 · 核对后可从历史复制")
         guard = getattr(self, "_clipboard_guard", None)
-        if getattr(guard, "persistent", False) and guard.pending:
+        if getattr(guard, "replaced", False) and guard.pending:
+            detail.append("粘贴优先 · 可从历史重新复制")
+        elif getattr(guard, "persistent", False) and guard.pending:
             detail.append("可手动恢复先前剪贴板 · 不覆盖后来复制的内容")
         elif (getattr(self.session, "uncertain_delivery", False)
                 or getattr(guard, "dispatched", False)):
@@ -3178,7 +3560,8 @@ class DictationApplication:
     def _return_to_ready(self) -> bool:
         if (not self.session_active and not getattr(self, "_recovery_inflight", False)
                 and self.bubble.state not in {"listening", "warming"}):
-            self.bubble.set_state("idle", self._pending_detail())
+            pending = self.session.unsent_parts and not self.session.copied_draft
+            self.bubble.set_state("saved" if pending else "idle", self._pending_detail())
         return False
 
     def show_menu(self, event) -> None:
@@ -3227,7 +3610,7 @@ class DictationApplication:
                              and not getattr(guard, "dispatched", False))
         repeat.connect("activate", lambda *_: self._repeat_last_text())
         menu.append(repeat)
-        if guard is not None and (guard.dispatched or guard.persistent) and guard.pending:
+        if guard is not None and (guard.dispatched or guard.persistent) and guard.pending and not guard.replaced:
             restore = Gtk.MenuItem(label=("恢复先前剪贴板（上次恢复失败）" if guard.restore_failed
                                           else "恢复先前剪贴板（请先核对粘贴）"))
             restore.set_tooltip_text("只恢复仍由听写拥有的选区，不覆盖你后来复制的新内容。")
@@ -3266,6 +3649,16 @@ class DictationApplication:
                 only_pending.set_sensitive(not self._batch_finalizing())
                 only_pending.connect("activate", lambda _, chosen=not_attempted: self._copy_recognized_text(chosen))
                 menu.append(only_pending)
+            if previous.delivered_batches:
+                with previous.batch.lock:
+                    edits = previous.late_edits.copy()
+                if edits:
+                    revised = tuple(replace(r, text=edits.get(r.job.ticket, r.text))
+                                    for r in previous.delivered_batches)
+                    candidate = ordered_draft(revised, previous.segment_counter, previous.missing_segments)
+                    copy_late = Gtk.MenuItem(label=f"复制{label}后台润色稿（{menu_preview(candidate)}）")
+                    copy_late.connect("activate", lambda _, chosen=candidate: self._copy_recognized_text(chosen))
+                    menu.append(copy_late)
             reviewed = previous.review.copy_candidate()
             if reviewed is not None:
                 candidate, _status = reviewed
@@ -3274,12 +3667,21 @@ class DictationApplication:
                 copy_review.connect("activate", lambda _, chosen=previous: self._copy_review_candidate(chosen))
                 menu.append(copy_review)
         failed = self._prune_failed_audio()
+        tape = self.recorder.replay() if hasattr(self, "recorder") else None
+        if tape:
+            scope = "最近一小时" if tape.base else "上次完整录音"
+            replay = Gtk.MenuItem(label=f"本地重新识别{scope}（仅内存2分钟）")
+            replay.set_tooltip_text("按原始录音重新识别，结果只供复制，不会重复粘贴或发给纠错模型")
+            replay.set_sensitive(not self._asr_busy() and not self._batch_finalizing() and not self._asr_unloading)
+            replay.connect("activate", lambda *_: self._retry_last_recording())
+            menu.append(replay)
         if failed:
             retry = Gtk.MenuItem(label=f"本地重试未识别音频（{len(failed)}段，仅内存2分钟）")
             retry.set_sensitive(not self._asr_busy() and not self._asr_unloading)
             retry.connect("activate", lambda *_: self._retry_failed_audio())
             menu.append(retry)
-            clear = Gtk.MenuItem(label="清除未识别音频缓存")
+        if failed or tape:
+            clear = Gtk.MenuItem(label="清除本地重试录音")
             clear.connect("activate", lambda *_: self._clear_failed_audio())
             menu.append(clear)
         if self._recovered_text:
@@ -3402,7 +3804,7 @@ def parse_arguments() -> argparse.Namespace:
 
 def main() -> int:
     arguments = parse_arguments()
-    if os.getenv("XDG_SESSION_TYPE", "x11").lower() != "x11":
+    if os.getenv("XDG_SESSION_TYPE", "x11").lower() != "x11" or not os.getenv("DISPLAY"):
         print("当前版本仅支持 X11 会话；Wayland 不允许通用的全局按键和文本注入。", file=sys.stderr)
         return 2
     instance = SingleInstance()

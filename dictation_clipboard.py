@@ -1,9 +1,9 @@
 """Conservative X11 selection transactions for automatic dictation pastes.
 
 The two selections are not interchangeable: Shift+Insert can use PRIMARY or
-CLIPBOARD depending on the target application.  We only replace selections
-whose contents can be restored as plain text.  A refusal never reads or
-replaces rich/file/image data.  The user may still explicitly copy the result.
+CLIPBOARD depending on the target application. By default both must be
+restorable as plain text. Explicit paste-first mode replaces both on STOP
+without requesting any of the previous owner's data.
 """
 from __future__ import annotations
 
@@ -63,8 +63,11 @@ class ClipboardGuard:
         self.restore_failed = False
         self.dispatched_at = 0.0
         self.persistent = False
+        self.replaced = False
 
-    def prepare(self, text, can_send=lambda: True, clients=None, persistent=False):
+    def prepare(self, text, can_send=lambda: True, clients=None, persistent=False, *, replace=False):
+        if replace and not persistent:
+            raise ValueError("clipboard replacement requires one-shot persistent delivery")
         if self.busy:
             self.reason = "clipboard_busy"
             return False
@@ -101,7 +104,11 @@ class ClipboardGuard:
             for selection in self.backend.selections:
                 owner = self.backend.owner(selection)
                 prior = previous.get(selection)
-                if prior and owner == prior.lease.xid:
+                if replace:
+                    # Same semantics as an explicit copy. Retain the owner ID
+                    # for race detection, never read the previous payload.
+                    snapshots[selection] = _Saved(owner, text)
+                elif prior and owner == prior.lease.xid:
                     snapshots[selection] = _Saved(owner, prior.text)
                 else:
                     snapshots[selection] = self.backend.snapshot(selection, owner, deadline)
@@ -126,6 +133,7 @@ class ClipboardGuard:
                 self.pending = claimed
                 self.generation += 1
                 self.persistent = persistent
+                self.replaced = replace
                 self.dispatched = False
                 self.dispatched_at = 0.0
                 self.restore_failed = False
@@ -177,6 +185,7 @@ class ClipboardGuard:
                         self.pending = retained
                         self.generation += 1
                         self.persistent = True
+                        self.replaced = self.replaced or replace
                         self.dispatched = previous_dispatched
                         self.restore_failed = False
                 else:

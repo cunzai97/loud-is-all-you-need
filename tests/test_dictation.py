@@ -583,7 +583,7 @@ def test_capture_no_vad_is_recoverable_not_auto_transcribed():
     captured = rec.stop_session()
     assert q.empty()
     assert captured[0] == chunk * 60 and captured[1]["queued_segments"] == 0
-    assert not rec._no_segment_frames
+    assert not rec._tape.pcm and rec.replay().pcm == chunk * 60
     a._collect_capture_report(a.session, captured)
     assert a.session.capture_outcome == "vad_no_segment"
     assert a.error_count == 1 and a._prune_failed_audio()[0].pcm == chunk * 60
@@ -616,7 +616,7 @@ def test_no_frames_distinct_and_no_recording_on_cancel():
     for _ in range(30):
         rec._handle_frame(_test_pcm(80, 1), False, .03)
     cancelled_pcm, report = rec.stop_session(discard=True)
-    assert not cancelled_pcm and report["discarded"] and not rec._no_segment_frames and q.empty()
+    assert not cancelled_pcm and report["discarded"] and not rec._tape.pcm and not rec.replay() and q.empty()
 
 
 def test_capture_with_emitted_segments_does_not_duplicate_audio():

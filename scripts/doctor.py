@@ -4,12 +4,13 @@ import argparse, ctypes.util, importlib.util, json, os, shutil, subprocess, sys
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from slash_paths import DEFAULT_MODEL, config_dir
+from slash_paths import DEFAULT_MODEL
+from dictation_polish import preferences_path
 from dictation_model_config import local_asr_directory
 from dictation_devices import resolve_python, policy, rocm_site
 
 def read_prefs():
-    path=Path(os.environ.get("DICTATION_PREFS") or config_dir()/"preferences.json").expanduser()
+    path=preferences_path()
     try:
         if not path.is_file() or path.is_symlink() or path.stat().st_size>1024**2:
             return {}

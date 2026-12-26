@@ -8,6 +8,11 @@ if [[ -f "${ROOT_DIR}/config.env" ]]; then
     set +a
 fi
 
+GUI_PYTHON="${SLASH_GUI_PYTHON:-${ROOT_DIR}/.venv/bin/python}"
+if [[ "${1:-}" == "--doctor" ]]; then
+    shift
+    exec "${GUI_PYTHON}" -B "${ROOT_DIR}/scripts/doctor.py" "$@"
+fi
 if [[ "${XDG_SESSION_TYPE:-x11}" != "x11" ]]; then
     echo "Local Voice Dictation currently requires an X11 desktop session." >&2
     exit 2
@@ -16,9 +21,9 @@ if ! command -v parec >/dev/null 2>&1; then
     echo "Missing parec. Install the Ubuntu package: pulseaudio-utils" >&2
     exit 2
 fi
-if ! "${ROOT_DIR}/.venv/bin/python" -c 'import gi, numpy, webrtcvad' >/dev/null 2>&1; then
+if ! "${GUI_PYTHON}" -c 'import gi, numpy, webrtcvad' >/dev/null 2>&1; then
     echo "Missing GTK/ASR client dependencies in .venv." >&2
     exit 2
 fi
 
-exec "${ROOT_DIR}/.venv/bin/python" "${ROOT_DIR}/dictation.py" "$@"
+exec "${GUI_PYTHON}" "${ROOT_DIR}/dictation.py" "$@"

@@ -225,6 +225,25 @@ def _owner():
             assert json.loads(line(target)) == {"entry": "".join(parts)}
             send(target, "C")
             assert json.loads(line(target)) == old_clip
+
+            # Both selections have non-text contents. The opt-in STOP mode
+            # must still deliver the long transcript once to a real GTK entry.
+            from gi.repository import GdkPixbuf
+            bitmap = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 4, 4)
+            bitmap.fill(0x445566ff)
+            clipboard.set_image(bitmap)
+            primary.set_image(bitmap)
+            assert clipboard.wait_is_image_available() and primary.wait_is_image_available()
+            session = application.session = d.Session(target_xid, focus=controller.focus(),
+                                                      segment_mode="batch", batch_delivery="paste")
+            long_text = "请检查模型和服务，保留端口 1235。" * 48
+            outcome = {}
+            application._deliver_segment(session, long_text, outcome, threading.Event())
+            assert outcome["state"] == "attempted", outcome
+            assert json.loads(line(target)) == {"entry": "".join(parts) + long_text}
+            for code in ("C", "P"):
+                send(target, code)
+                assert json.loads(line(target)) == long_text
         finally:
             controller.close()
     finally:

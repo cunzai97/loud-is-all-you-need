@@ -20,10 +20,10 @@ import unicodedata
 import uuid
 from pathlib import Path
 
-from app.config_store import app_data_dir
+from slash_paths import DEFAULT_CORPUS
 
 MOUNT = None
-DEFAULT_ROOT = app_data_dir() / "personal-asr-training"
+DEFAULT_ROOT = DEFAULT_CORPUS
 GIB = 1 << 30
 LIMIT = 20 * GIB
 RESERVE = 35 * GIB

@@ -98,12 +98,13 @@ def history_rows(path, now):
             continue
         try:
             row = json.loads(line)
-            if not isinstance(row, dict) or row.get("delivery") != "sent":
+            if not isinstance(row, dict) or row.get("delivery") not in {"sent", "attempted"}:
                 continue
             when = dt.datetime.fromisoformat(row["ts"])
             if when.tzinfo is None or not now - LOOKBACK <= when.timestamp() <= now:
                 continue
-            raw, final = row["raw"], row["final"]
+            raw = row["raw"]
+            final = row.get("final") or row.get("candidate") or ""
             if not all(isinstance(x, str) and 0 < len(x) <= 2400 for x in (raw, final)):
                 continue
             identity = (row["ts"], raw, final)
@@ -653,7 +654,7 @@ class Learner:
         self.history = history
         self.prefs = prefs
         self.idle = idle
-        self.ranker = ranker or LocalRanker()
+        self.ranker = ranker
         self.clock = clock
         self.guard = threading.Lock()
         self.stop_event = threading.Event()
@@ -661,7 +662,7 @@ class Learner:
 
     def cancel(self):
         self.stop_event.set()
-        if self.guard.locked():
+        if self.guard.locked() and self.ranker is not None:
             self.ranker.abort()
 
     def launch(self, manual=False):
@@ -681,7 +682,10 @@ class Learner:
                 fresh = [r for r in rows if key(r) not in reviewed]
                 if self.stop_event.is_set() or not self.idle():
                     raise Later("已让位给听写")
-                selected = self.ranker(fresh, self.stop_event) if fresh else []
+                # Standalone use needs no model server. collect() already
+                # orders by evidence and every suggestion still needs review.
+                selected = (self.ranker(fresh, self.stop_event)
+                            if self.ranker is not None and fresh else fresh[:MAX_SELECTIONS])
                 if self.stop_event.is_set() or not self.idle():
                     raise Later("已让位给听写")
                 self.store.save_results(now, n, selected)

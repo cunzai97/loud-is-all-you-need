@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import urllib.error
 import numpy as np
 from dictation_polish import echoes_terms
+from dictation_capture import split_pcm
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ def exception_reason(exc: Exception) -> str:
     return "exception_" + type(exc).__name__
 
 
-def recognize_final(asr, pcm, context, hints, prior, cancelled) -> FinalResult:
+def recognize_final(asr, pcm, context, hints, prior, cancelled, *, repair=False) -> FinalResult:
     """Retry at most once on the same owned local worker, without prompt bias.
 
     Never infer silence from RMS alone. Exact zero PCM is silence; a faint short
@@ -72,9 +73,28 @@ def recognize_final(asr, pcm, context, hints, prior, cancelled) -> FinalResult:
         return result(raw, "ok", 1, first)
     if first == "empty" and stats["low_level_short"] and stats["active_ms"] < 60:
         return result("", "empty_low_level_short", 1, first)
-    # Truncation, timeout and model errors are not automatically replayed: the
-    # worker could still be busy, or a repeat with unchanged limits cannot help.
-    if first not in {"empty", "echo", "transport", "http_502", "http_503", "http_504"}:
+    # Never replay a timeout into a possibly busy worker. On a length hit
+    # only a shorter input can help; accept the replacement only as a whole.
+    if repair and first == "truncated" and stats["audio_ms"] >= 2000:
+        from dictation_batch import join_text
+        parts = []
+        for attempt, part in enumerate(split_pcm(pcm, halves=True), 2):
+            if cancelled():
+                return result("", "cancelled", attempt-1, first)
+            try:
+                text = asr.retry_final(part).strip()
+            except Exception as exc:
+                return result("", exception_reason(exc), attempt, first)
+            if not text or echoes_terms(text, hints):
+                return result("", "truncated", attempt, first)
+            parts.append(text)
+        if cancelled():
+            return result("", "cancelled", len(parts)+1, first)
+        return result(join_text(parts), "ok", len(parts)+1, first)
+    retryable = {"empty", "echo", "transport", "http_502", "http_503", "http_504"}
+    if repair:
+        retryable.update(("exception_RuntimeError", "http_500"))
+    if first not in retryable:
         return result("", first, 1, first)
     try:
         raw = asr.retry_final(pcm).strip()

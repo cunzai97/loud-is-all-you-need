@@ -252,10 +252,13 @@ class SettingsDialog(Gtk.Dialog):
         self.batch_chars = spin(threshold(llm.get("batch_chars", 160)), MIN_CHARS, MAX_CHARS, 20)
         row(polish, 7, "批量整理字数（Unicode）", self.batch_chars)
         self.batch_delivery = Gtk.ComboBoxText()
-        self.batch_delivery.append("session", "停止后一次尝试输入完整文稿")
+        self.batch_delivery.append("paste", "粘贴优先（替换剪贴板和鼠标选区）")
+        self.batch_delivery.append("session", "保护原剪贴板，安全时粘贴")
         self.batch_delivery.append("copy", "停止后仅留存，右键手动复制")
-        self.batch_delivery.set_active_id("copy" if llm.get("batch_delivery") == "copy" else "session")
+        delivery = llm.get("batch_delivery")
+        self.batch_delivery.set_active_id(delivery if delivery in ("copy", "paste") else "session")
         row(polish, 8, "批量模式投递", self.batch_delivery)
+        self.batch_delivery.set_tooltip_text("粘贴优先不等后台润色，会覆盖原有图片、文件列表或富文本，不能恢复。迟到的润色稿可右键复制。窗口切换或停止后有新输入时仅暂存。")
         def batch_widgets(*_):
             enabled = self.segment_mode.get_active_id() == "batch"
             self.batch_chars.set_sensitive(enabled)

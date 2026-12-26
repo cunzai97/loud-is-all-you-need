@@ -288,7 +288,25 @@ def test_attempted_batch_neutral_banner_and_repeat_remains_disabled_after_restor
     assert "不自动重复" in a._set_tooltip_safe.call_args.args[0]
 
 
-def test_actual_gtk_batch_settings_roundtrip_is_opt_in(tmp_path, monkeypatch):
+def test_paste_first_watches_for_edits_only_after_stop(monkeypatch):
+    a = batch_app(monkeypatch, [], delivery="paste")
+    a.session.batch_cfg["batch_delivery"] = "paste"
+    a.session_active = False
+    a._asr_warming = True
+    a._pending_stop_gen = 0
+    a._start_input_watch = Mock()
+    a.recorder = Mock()
+    a._play_sound = Mock()
+    a._complete_stop_after_drain = Mock()
+    a.start_recording()
+    assert a.session_active and a.session.batch_delivery == "paste"
+    a._start_input_watch.assert_not_called()
+    a.stop_recording(0)
+    a._start_input_watch.assert_called_once_with(a.session)
+
+
+@pytest.mark.parametrize("delivery", ["copy", "paste", "session"])
+def test_actual_gtk_batch_settings_roundtrip_is_opt_in(tmp_path, monkeypatch, delivery):
     from dictation_settings import SettingsDialog
     if not d.Gtk.init_check()[0]:
         pytest.skip("isolated GTK display required")
@@ -305,12 +323,12 @@ def test_actual_gtk_batch_settings_roundtrip_is_opt_in(tmp_path, monkeypatch):
             assert dialog.batch_chars.get_sensitive()
             assert not dialog.prewarm.get_sensitive() and not dialog.final_review.get_sensitive()
             dialog.batch_chars.set_value(160)
-            dialog.batch_delivery.set_active_id("copy")
+            dialog.batch_delivery.set_active_id(delivery)
             return d.Gtk.ResponseType.OK
         monkeypatch.setattr(dialog,"run",run)
         assert dialog.edit()
         cfg=prefs.get()["llm_polish"]
-        assert cfg["batch_chars"]==160 and cfg["batch_delivery"]=="copy"
+        assert cfg["batch_chars"]==160 and cfg["batch_delivery"]==delivery
         assert cfg["segment_mode"]=="batch" and cfg["wait_ms"]==5000
         assert cfg["prewarm_on_record"] is True and cfg["final_review"] is False
     finally:dialog.destroy()
