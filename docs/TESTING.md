@@ -1,7 +1,7 @@
 # 验证边界
 目标是 Linux/X11 桌面的 Qwen3-ASR 听写，不是声称在所有设备上承诺相同准确度或延迟。CPU、CUDA 和特定 ROCm 组合的可用性取决于操作系统、驱动、具体模型文件和依赖版本。
 
-使用公开的人工构造用例，不含个人语料：
+使用公开的人工构造用例，不含个人语料。合成回归中的 FLAC 互操作测试需要系统的 FFmpeg（Ubuntu/Debian 包名 `ffmpeg`，提供 `/usr/bin/ffmpeg`）；日常 ASR、FLAC 保存与回放不因这项测试而依赖 FFmpeg。测试前通过软件管理器安装。
 ```bash
 .venv/bin/python -m pip install pytest  # 仅开发测试需要
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -p no:cacheprovider -q tests
