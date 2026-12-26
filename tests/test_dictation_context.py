@@ -90,14 +90,14 @@ def test_context_echo_and_full_or_pair_boundary_protection():
     assert pair_safe(FIRST, SECOND, FIRST.replace("。", "，"), SECOND)
     assert not pair_safe(FIRST, SECOND, FIRST + "然后", SECOND[2:])
     assert not pair_safe(
-        "不要改动 1235，先用Muse。", SECOND, "不要改动 1236，先用Muse。", SECOND
+        "不要改动 1235，先用Muse。", SECOND, "", SECOND
     )
-    assert not pair_safe("先用Muse。", SECOND, "先用Claude Code。", SECOND)
+    assert pair_safe("先用Muse。", SECOND, "先用Claude Code。", SECOND)
     assert not pair_safe(FIRST, SECOND, FIRST, FIRST + SECOND)
     assert not pair_safe(FIRST, SECOND, SECOND, FIRST)
     assert full_review_safe((FIRST, SECOND), FIRST + SECOND)
     assert not full_review_safe((FIRST, SECOND), FIRST)
-    assert not full_review_safe((FIRST, "千万不要删除文件。"), FIRST + "千万删除文件。")
+    assert not full_review_safe((FIRST, "千万不要删除文件。"), "")
 
 
 def test_rolling_take_identity_and_session_isolation():

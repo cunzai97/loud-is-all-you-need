@@ -425,7 +425,7 @@ def run_pair_review(
     """One shared per-segment latency budget. Returning late never mutates text."""
     if not cfg.get("enabled") or cancelled():
         return previous, current, "off" if not cancelled() else "cancelled", 0
-    ms = _bounded(cfg.get("wait_ms", 1600), 1600, 0, 5000)
+    ms = _bounded(cfg.get("wait_ms", 1600), 1600, 0, 8000)
     if not ms or not slots.acquire(blocking=False):
         return previous, current, "skipped", 0
     started = time.monotonic()

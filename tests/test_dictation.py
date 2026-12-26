@@ -38,17 +38,25 @@ def test_cleanup(text, expected):
 @pytest.mark.parametrize(
     "a,b",
     [
-        ("保留 1235，不要修改 app.ts。", "改成 1236，修改 app.py。"),
-        ("不要改前端，改后端。", "不要改后端，改前端。"),
-        ("使用 --force", "使用 force"),
-        ("使用 7900 XTX", "使用 7900 XT"),
-        ("打开 src/App.tsx", "打开 src/app.tsx"),
-        ("先别提交", "先提交"),
-        ("打开页面", "打开页面\n继续"),
+        ("这里完整描述需求。", ""),
+        ("这里完整描述需求。", "   "),
+        ("这里完整描述需求。", None),
     ],
 )
 def test_guard(a, b):
     assert not p.safe_polish(a, b)
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        ("然后，Read Me是整个英文版吧？", "然后，README是整个英文版吧？"),
+        ("不要打乱说话原本的那个，语言结构啊", "不要打乱原本的语言结构"),
+        ("在ReadMe里面说一下", "在 README.md 里说明一下"),
+    ],
+)
+def test_guard_trusts_llm_output(a, b):
+    assert p.safe_polish(a, b)
 
 
 def test_dictionary(tmp_path):

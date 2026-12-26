@@ -1233,28 +1233,9 @@ def _protected_tokens(text):
 
 
 def polish_guard_reason(original, candidate):
-    """Lightweight sanity guard: trust the LLM on phrasing, filler, and word order."""
-    if not isinstance(original, str) or not isinstance(candidate, str) or not candidate:
+    """Trust LLM output; reject only empty or non-string responses."""
+    if not isinstance(original, str) or not isinstance(candidate, str) or not candidate.strip():
         return "empty_or_invalid"
-    if len(candidate) < len(original) * 0.45:
-        return "output_too_short"
-    if len(candidate) > len(original) * 1.6 + 12:
-        return "output_too_long"
-    if any(
-        ch in candidate and ch not in original
-        for ch in ("\n", "\r", "\x00", "`", "$", ";", "|", "&", ">", "<")
-    ):
-        return "new_control_or_shell_char"
-    if _protected_tokens(original) != _protected_tokens(candidate):
-        return "protected_tokens"
-    for marker in ("不要", "不能", "禁止", "不允许", "只改", "仅改", "别改", "无需"):
-        if original.count(marker) != candidate.count(marker):
-            return "negation_count"
-        if marker in original:
-            def targets(text):
-                return [re.sub(r"[，。、\s]", "", part)[:4] for part in text.split(marker)[1:]]
-            if targets(original) != targets(candidate):
-                return "negation_scope"
     return ""
 
 

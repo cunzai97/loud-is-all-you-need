@@ -2354,7 +2354,7 @@ class DictationApplication:
         if not cfg.get("enabled") or not text:
             return text, "off", 0
         try:
-            limit = min(5.0, max(0.0, float(cfg.get("wait_ms", 1600)) / 1000))
+            limit = min(8.0, max(0.0, float(cfg.get("wait_ms", 1600)) / 1000))
         except (ValueError, TypeError):
             limit = 1.6
         if not limit or not self._polish_slots.acquire(blocking=False):
@@ -2758,7 +2758,7 @@ class DictationApplication:
         if cancelled():
             return BatchResult(job, text, "older_or_cancelled")
         try:
-            wait = min(5.0, max(0.0, float(cfg.get("wait_ms", 1600)) / 1000))
+            wait = min(8.0, max(0.0, float(cfg.get("wait_ms", 1600)) / 1000))
         except (ValueError, TypeError):
             wait = 1.6
         if not wait or not self._batch_slot.acquire(blocking=False):

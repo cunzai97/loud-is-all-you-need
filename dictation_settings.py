@@ -225,10 +225,10 @@ class SettingsDialog(Gtk.Dialog):
         self.llm.set_active(bool(llm.get("enabled")))
         polish.attach(self.llm, 0, 0, 2, 1)
         try:
-            wait_ms = min(5000, max(0, float(llm.get("wait_ms", 1600))))
+            wait_ms = min(8000, max(0, float(llm.get("wait_ms", 1600))))
         except (TypeError, ValueError, OverflowError):
             wait_ms = 1600
-        self.wait = spin(wait_ms, 0, 5000, 100)
+        self.wait = spin(wait_ms, 0, 8000, 100)
         row(polish, 1, "最大等待时间（毫秒）", self.wait)
         self.prewarm = Gtk.CheckButton(label="开始录音时预热整理模型")
         self.prewarm.set_active(bool(llm.get("prewarm_on_record", True)))
