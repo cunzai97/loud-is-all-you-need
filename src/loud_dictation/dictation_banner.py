@@ -72,7 +72,7 @@ class StatusBanner(Gtk.Window):
             self.hide()
 
     def _label_text(self) -> str:
-        if self.preview and self.mode in ("listening", "processing", "error", "done", "notice"):
+        if self.preview and self.mode in ("listening", "processing", "error", "done", "notice", "preview"):
             return self.preview
         if self.mode == "listening":
             if self.count > 0:
@@ -138,6 +138,7 @@ class StatusBanner(Gtk.Window):
         palette = {
             "listening": (1.0, 0.32, 0.28),
             "processing": (0.42, 0.70, 1.0),
+            "preview": (0.76, 0.64, 1.0),
             "done": (0.38, 0.90, 0.52),
             "notice": (0.60, 0.73, 0.85),
             "error": (1.0, 0.35, 0.35),
@@ -160,23 +161,42 @@ class StatusBanner(Gtk.Window):
 
         pulse = (math.sin(self.phase * 2.2) + 1) / 2
         dot_alpha = 0.45 + 0.55 * pulse if self.mode == "listening" else 0.95
-        context.arc(24, height / 2, 7, 0, math.tau)
+        context.arc(24, 22 if self.mode == "preview" else height / 2, 7, 0, math.tau)
         context.set_source_rgba(*color, dot_alpha)
         context.fill()
 
         layout = PangoCairo.create_layout(context)
         desc = Pango.FontDescription.from_string("Sans Bold 14")
         layout.set_font_description(desc)
-        layout.set_text(self._label_text(), -1)
+        label = self._label_text()
+        if self.mode == "preview":
+            heading, _, body = label.partition("\n")
+            heading_layout = PangoCairo.create_layout(context)
+            heading_layout.set_font_description(Pango.FontDescription.from_string("Sans Bold 11"))
+            heading_layout.set_text(heading, -1)
+            context.move_to(42, 13)
+            context.set_source_rgba(*color, 1.0)
+            PangoCairo.show_layout(context, heading_layout)
+            layout.set_font_description(Pango.FontDescription.from_string("Sans 13"))
+            layout.set_width(600 * Pango.SCALE)
+            layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+            layout.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            layout.set_height(-9)
+            layout.set_spacing(3 * Pango.SCALE)
+            label = body.replace("\n", " ")
+        layout.set_text(label, -1)
         _ink, logical = layout.get_extents()
         text_w = logical.width / Pango.SCALE
         text_h = logical.height / Pango.SCALE
-        context.move_to(42, (height - text_h) / 2)
+        context.move_to(42, 40 if self.mode == "preview" else (height - text_h) / 2)
         context.set_source_rgba(1, 1, 1, 0.98)
         PangoCairo.show_layout(context, layout)
 
         needed_w = int(text_w + 62)
         needed_h = 54
+        if self.mode == "preview":
+            needed_w = max(needed_w, heading_layout.get_pixel_size()[0] + 68)
+            needed_h = int(text_h + 58)
         if abs(width - needed_w) > 4 or abs(height - needed_h) > 4:
             self.area.set_size_request(needed_w, needed_h)
             self.resize(needed_w, needed_h)

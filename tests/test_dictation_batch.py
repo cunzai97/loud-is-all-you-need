@@ -312,11 +312,14 @@ def test_paste_first_watches_for_edits_throughout_recording(monkeypatch, via_wak
     a._start_input_watch.assert_called_once_with(a.session)
 
 
-@pytest.mark.parametrize("delivery", ["copy", "paste", "session"])
+@pytest.mark.parametrize("delivery", ["copy", "paste", "session", "preview"])
 def test_actual_gtk_batch_settings_roundtrip_is_opt_in(tmp_path, monkeypatch, delivery):
     from dictation_settings import SettingsDialog
     if not d.Gtk.init_check()[0]:
         pytest.skip("isolated GTK display required")
+    # These dialogs are destroyed immediately, without a GTK event loop.
+    # Don't leave a device discovery thread holding GTK objects across tests.
+    monkeypatch.setattr("dictation_device_ui.DevicePage.refresh", lambda self: None)
     prefs=d.PrefsStore(tmp_path/"prefs.json")
     prefs.update_settings({"llm_polish":{"segment_mode":"pair","wait_ms":5000,
                                        "prewarm_on_record":True,"final_review":False}})
@@ -347,6 +350,7 @@ def test_rules_page_manual_add_roundtrip(tmp_path, monkeypatch):
     from dictation_settings import SettingsDialog
     if not d.Gtk.init_check()[0]:
         pytest.skip("isolated GTK display required")
+    monkeypatch.setattr("dictation_device_ui.DevicePage.refresh", lambda self: None)
     prefs = d.PrefsStore(tmp_path / "prefs.json")
     defaults = dict(silence_ms=1200, drain_ms=450, asr_idle_seconds=60, asr_device="auto")
     dialog = SettingsDialog(None, prefs, defaults)
@@ -530,7 +534,8 @@ def enter_app(monkeypatch, delivery="paste"):
     guard = a._clipboard_guard = Mock(generation=1)
     guard.wait_for_enter.return_value = True
     guard.owns_pending.return_value = True
-    s.batch.add(Piece(1, "初稿好了小玉", "初稿好了小玉"))
+    raw = "初稿，好了小玉" if delivery == "preview" else "初稿好了小玉"
+    s.batch.add(Piece(1, raw, raw))
     job, = s.batch.seal()
     return a, s, guard, job
 
@@ -636,3 +641,78 @@ def test_voice_stop_runs_worker_before_enter_and_omits_command(monkeypatch):
         assert s.enter_status == "sent" and s.recognized == ["请检查文档。"]
     finally:
         close(a, ts)
+
+
+@pytest.mark.parametrize("action", ["choose", "wait", "timeout", "focus", "unavailable", "cancel"])
+def test_preview_only_one_transaction(monkeypatch, action):
+    pytest.importorskip("pypinyin")
+    a, s, guard, job = enter_app(monkeypatch, "preview")
+    grab = Mock()
+    grab.poll.return_value = grab.down.return_value = False
+    factory = Mock(return_value=grab)
+    if action == "unavailable":
+        factory.side_effect = RuntimeError("key already in use")
+    monkeypatch.setattr(d, "PreviewEnter", factory)
+    d.GLib.timeout_add = Mock()
+    a._maybe_complete_batch(s)
+    a._maybe_complete_batch(s)
+    assert "初稿" in a.banner.preview and "小玉" not in a.banner.preview
+    assert ("回车" in a.banner.preview) == (action != "unavailable")
+    factory.assert_called_once_with(11)
+    a.x11.paste.assert_not_called()
+    if action == "cancel":
+        a._pending_stop_gen = 0
+        a.recorder = Mock()
+        a.cancel_recording()
+        assert not a._poll_batch_preview(s)
+        assert not s.batch.resolve(Result(job, "晚到稿", "ok"))
+        a.x11.paste.assert_not_called()
+        grab.close.assert_called_once()
+        return
+    if action == "choose":
+        grab.poll.return_value = grab.down.return_value = True
+        assert a._poll_batch_preview(s)
+        a.x11.paste.assert_not_called()
+        grab.down.return_value = False  # The model finished while Return was held.
+    elif action == "focus":
+        a.x11.focus.return_value = 77
+    result = Result(job, "初稿", "timeout") if action == "timeout" else Result(job, "润色稿。", "ok")
+    assert s.batch.resolve(result)
+    a._maybe_complete_batch(s)
+    assert not a._poll_batch_preview(s)
+    spin_until(lambda: s.watch_stop.is_set())
+    assert not a._poll_batch_preview(s)
+    assert s.preview_grab is None and not s.pending_late_tickets
+    if action == "focus":
+        a.x11.paste.assert_not_called()
+        a._write_clipboard.assert_called_once_with("润色稿。")
+    else:
+        a.x11.paste.assert_called_once_with(11)
+        assert guard.prepare.call_args.args[0] == ("初稿" if action in ("choose", "timeout") else "润色稿。")
+    assert a.x11.press_enter.call_count == int(action in ("wait", "unavailable"))
+    a.x11.undo.assert_not_called()
+
+
+def test_preview_choose_uses_even_the_first_local_batch_and_discards_late_results(monkeypatch):
+    a = batch_app(monkeypatch, [], 80, delivery="preview")
+    s = a.session
+    s.segment_counter = 2
+    first = "第一段原文" * 17 + "。"
+    job, = s.batch.add(Piece(1, first, first))
+    assert s.batch.resolve(Result(job, "已经润色第一段。", "ok"))
+    s.batch.add(Piece(2, "第二段", "第二段"))
+    last, = s.batch.seal()
+    grab = Mock()
+    grab.poll.return_value = grab.down.return_value = False
+    monkeypatch.setattr(d, "PreviewEnter", Mock(return_value=grab))
+    d.GLib.timeout_add = Mock()
+    a._maybe_complete_batch(s)
+    assert a.banner.preview.endswith(first + "第二段")
+    grab.poll.return_value = True
+    assert not a._poll_batch_preview(s)
+    spin_until(lambda: s.watch_stop.is_set())
+    assert not s.batch.resolve(Result(last, "迟到的第二段。", "ok"))
+    a._maybe_complete_batch(s)
+    a._fixture_paste.assert_called_once()
+    assert a._fixture_paste.call_args.args[0] == first + "第二段"
+    assert s.recognized == [first + "第二段"]

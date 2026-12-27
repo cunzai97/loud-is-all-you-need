@@ -143,11 +143,18 @@ class BatchSession:
             self.results[ticket] = result
             return True
 
-    def take_ready(self, *, allow_local=False):
+    def local_results(self):
+        """Snapshot the complete local manuscript, including already polished jobs."""
+        with self.lock:
+            return tuple(Result(job, job.local, "preview") for job in self.jobs.values())
+
+    def take_ready(self, *, allow_local=False, use_preview=False):
         with self.lock:
             if self.cancelled or self.claimed or not self.sealed:
                 return None
-            if allow_local:
+            if use_preview:
+                self.results = {r.job.ticket: r for r in self.local_results()}
+            elif allow_local:
                 for ticket, job in self.jobs.items():
                     if ticket not in self.results:
                         self.results[ticket] = Result(job, job.local, "background")

@@ -451,6 +451,74 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 print("rejected paste: existing text retained, no extra Enter", flush=True)
 
                 focus()
+                a._pending_stop_gen = 0
+                a.recorder, a.segments = Mock(), Mock(unfinished_tasks=0)
+                a.banner = d.StatusBanner(a)
+                for action in ("Return", "KP_Enter", "wait", "voice", "escape", "edit", "long"):
+                    focus()
+                    js("window.enters=[]; true")
+                    pump(.15)
+                    b = BatchSession()
+                    s = a.session = d.Session(xid, focus=controller.focus(), field_id=tracker.current,
+                                              segment_mode="batch", batch=b, batch_delivery="preview",
+                                              segment_counter=1, auto_enter=True,
+                                              wake_stop_triggered=action in ("Return", "voice"),
+                                              wake_stop_phrases=("好了小鱼",))
+                    a._batch_register(s)
+                    a._start_input_watch(s)
+                    if action in ("Return", "wait"):
+                        s.field_id = None  # No AT-SPI field identity or editable selection API.
+                    raw = "待选原稿" + ("好了小鱼" if s.wake_stop_triggered else "")
+                    if action == "long":
+                        raw += "测试中英文换行与显示。Preview " * 26 + "结束。"
+                    jobs = b.add(Piece(1, raw, raw))
+                    job, = jobs + b.seal()
+                    a._maybe_complete_batch(s)
+                    pump(.22)
+                    assert s.preview_grab and "待选原稿" in a.banner.preview, a.banner.preview
+                    assert "好了小鱼" not in a.banner.preview
+                    assert a.banner.get_visible() and a.banner.mode == "preview"
+                    assert controller.focus() == s.focus
+                    if action == "long":
+                        width, height = a.banner.get_size()
+                        assert 500 <= width <= 720 and 130 <= height <= 450, (width, height)
+                    assert dom() == {"text": "", "pastes": []}
+                    def key(name):
+                        subprocess.run(["xdotool", "keydown", name, "sleep", "0.08", "keyup", name],
+                                       env=env, check=True, timeout=3)
+                        pump(.2)
+                    if action in ("Return", "KP_Enter", "long"):
+                        key(action if action != "long" else "Return")
+                        chosen = raw if action == "long" else "待选原稿"
+                        assert dom() == {"text": chosen, "pastes": [chosen]}, dom()
+                        assert js("enters") == [] and not s.edited.is_set()
+                        assert not b.resolve(Result(job, "迟到的文字", "ok"))
+                        a._maybe_complete_batch(s)
+                        key("Return")
+                        assert js("enters") == [["edit", chosen]] and dom()["pastes"] == [chosen]
+                    elif action == "escape":
+                        a.cancel_recording()
+                        pump(.12)
+                        assert not b.resolve(Result(job, "不能粘贴", "ok"))
+                        key("Return")
+                        assert js("enters") == [["edit", ""]] and dom()["pastes"] == []
+                    else:
+                        if action == "edit":
+                            key("a")
+                        assert b.resolve(Result(job, final, "ok"))
+                        a._maybe_complete_batch(s)
+                        pump(.5)
+                        if action == "edit":
+                            assert dom() == {"text": "a", "pastes": []} and clip.wait_for_text() == final
+                        else:
+                            assert dom() == {"text": final, "pastes": [final]}, dom()
+                        assert js("enters") == ([["edit", final]] if action == "voice" else [])
+                    assert s.preview_grab is None and js("undos") == 0
+                    print("preview OK", action, flush=True)
+
+                focus()
+                a.banner.destroy()
+                a.banner = Mock()
                 five, _, _ = session(["已经取消。"], cancel=True)
                 assert js("pastes.length") == 0 and not five.recognized
                 print("cancel: no paste", True, flush=True)

@@ -46,6 +46,7 @@ from dictation_batch import ordered_draft
 from dictation_context import SessionReview, RollingPair, review_settings, run_pair_review, run_final_review, pair_safe
 from dictation_batch import BatchSession, Piece as BatchPiece, Result as BatchResult, MAX_QUEUED as BATCH_MAX_QUEUED, join_text as join_batch_text
 from dictation_draft import DraftRange
+from dictation_preview import PreviewEnter
 from dictation_clipboard import ClipboardGuard, GtkX11Clipboard, DELIVERY_TIMEOUT
 from wake_word import WakeWordEngine, normalize_wake_settings, possible_stop_prefix, strip_trailing_stop_phrase
 
@@ -353,6 +354,9 @@ class Session:
     late_cancelled: threading.Event = field(default_factory=threading.Event)
     late_replace_pending: bool = False
     draft_range: DraftRange | None = None
+    preview_waiting: bool = False
+    preview_accepted: bool = False
+    preview_grab: PreviewEnter | None = None
     dispatched_at: float = 0.0
     repair_results: tuple = ()
     recovered_segments: dict[int, str] = field(default_factory=dict)
@@ -379,6 +383,11 @@ class Session:
     segment_paste_confirmed: bool = False
     enter_status: str = ""
 
+    def close_preview(self):
+        if self.preview_grab is not None:
+            self.preview_grab.close()
+            self.preview_grab = None
+
     def close_draft_range(self):
         if self.draft_range is not None:
             self.draft_range.close()
@@ -386,7 +395,8 @@ class Session:
 
     @property
     def enter_requested(self):
-        return self.auto_enter and self.wake_stop_triggered and self.batch_delivery != "copy"
+        return (self.auto_enter and self.wake_stop_triggered and not self.preview_accepted
+                and self.batch_delivery != "copy")
 
     def batch_draft(self, results, *, repair=False):
         recovered = self.recovered_segments if repair else {}
@@ -538,7 +548,7 @@ def _watch_requires_save(previous, current, record_groups=()):
     return not (chord_down and newly <= allowed)
 
 
-def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event, record_groups=()) -> None:
+def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event, record_groups=(), session=None) -> None:
     """Watch keyboard edits only. Mouse activity does not imply an edit.
     The active window and X11 focus are checked again at actual dispatch.
     """
@@ -566,6 +576,10 @@ def _watch_user_input(cancel_event: threading.Event, stop_event: threading.Event
             ) else ()
             for key in ignore:
                 current[key >> 3] |= 1 << (key & 7)
+            grab = session.preview_grab if session else None
+            if grab is not None and not any(physical[k >> 3] & (1 << (k & 7)) for k in ignore):
+                for k in grab.codes:
+                    current[k >> 3] &= ~(1 << (k & 7))
             cur_bytes = bytes(current)
             # Trigger on any newly pressed key compared to baseline.
             if _watch_requires_save(baseline_bytes, cur_bytes, chord_down):
@@ -1477,7 +1491,8 @@ class DictationApplication:
     def start(self) -> None:
         files = [f"src/loud_dictation/{name}" for name in ("dictation.py", "dictation_final.py", "dictation_settings.py", "dictation_devices.py", "dictation_polish.py", "dictation_learning.py", "dictation_learning_ui.py", "dictation_training_data.py", "dictation_training_ui.py", "dictation_menu_preview.py", "dictation_history_hotkeys.py", "dictation_model_config.py", "dictation_endpoint_ui.py", "dictation_clipboard.py", "dictation_device_ui.py", "dictation_corpus_storage_ui.py", "dictation_context.py", "dictation_batch.py", "dictation_capture.py", "dictation_prelabel.py")] + ["workers/asr_hf.py", "workers/asr_decode.py", "workers/asr_personal_adapter.py"]
         files.extend(["src/loud_dictation/slash_paths.py", "src/loud_dictation/wake_word.py", "src/loud_dictation/dictation_companion_ui.py", "src/loud_dictation/companion/__init__.py", "src/loud_dictation/companion/pack.py", "src/loud_dictation/companion/bubble.py",
-                      "src/loud_dictation/dictation_banner.py", "src/loud_dictation/dictation_draft.py"])
+                      "src/loud_dictation/dictation_banner.py", "src/loud_dictation/dictation_draft.py",
+                      "src/loud_dictation/dictation_preview.py"])
         files.extend(f"modules/desktop_pet/loud_pet/{name}" for name in
                      ("__init__.py", "pack.py", "window.py", "menu.py", "appearance.py"))
         build = hashlib.sha256(b"".join((ROOT_DIR / f).read_bytes() for f in files)).hexdigest()[:12]
@@ -1877,6 +1892,7 @@ class DictationApplication:
                 self._collect_capture_report(self.session, self.recorder.stop_session())
                 self._queue_session_finish(self.session)
         self.session.watch_stop.set()
+        self.session.close_preview()
         self.session.close_draft_range()
         if self.session.review_pending:
             self.session.review.invalidate()
@@ -1894,7 +1910,7 @@ class DictationApplication:
             self.session.batch = BatchSession(llm_cfg.get("batch_chars", 160))
             self.session.batch_cfg = llm_cfg
             delivery = llm_cfg.get("batch_delivery")
-            self.session.batch_delivery = delivery if delivery in ("copy", "paste") else "session"
+            self.session.batch_delivery = delivery if delivery in ("copy", "paste", "preview") else "session"
             self._batch_register(self.session)
         self._preview_key = None
         stop_hint = self._wake_stop_phrases[0] if getattr(self, "_wake_stop_phrases", ()) else ""
@@ -1982,6 +1998,7 @@ class DictationApplication:
             # A paste-first session can still have a replacement queued after
             # the ASR queue and the corpus writer have finished. Keep its draft.
             session = self.session
+            session.close_preview()
             session.close_draft_range()
             if ((session.batch_delivery_state == "attempted" or session.copy_on_block)
                     and (session.pending_late_tickets or session.late_replace_pending)):
@@ -2018,7 +2035,7 @@ class DictationApplication:
         session.watch_started = True
         groups = getattr(getattr(self, "hotkey", None), "_record_groups", ())
         threading.Thread(
-            target=_watch_user_input, args=(session.edited, session.watch_stop, groups),
+            target=_watch_user_input, args=(session.edited, session.watch_stop, groups, session),
             name="dictation-watch", daemon=True,
         ).start()
 
@@ -2091,7 +2108,8 @@ class DictationApplication:
 
     def _set_processing_ui_safe(self, session) -> bool:
         if (session is self.session and not self.session_active and not self.closed
-                and not session.cancelled.is_set()):
+                and not session.cancelled.is_set() and not session.preview_waiting
+                and not session.batch_delivery_state):
             self.bubble.set_state("processing")
             self.banner.show_status("processing")
         return False
@@ -2197,7 +2215,9 @@ class DictationApplication:
                 "uncertain": "本次文稿输入未确认 · 核对后再决定是否手动粘贴",
             }
             msg = messages[state]
-            if state == "attempted" and session.enter_requested:
+            if state == "attempted" and session.preview_accepted:
+                msg = "已采用本地稿 · 未自动回车"
+            elif state == "attempted" and session.enter_requested:
                 msg = "已粘贴润色稿并按回车" if session.enter_status == "sent" else "未自动回车 · 请核对输入框"
             if state == "saved":
                 why = {
@@ -2287,6 +2307,8 @@ class DictationApplication:
 
     def _preview(self, session, text, cut=None):
         if session is not self.session or session.cancelled.is_set() or self.closed:
+            return False
+        if session.preview_waiting or session.batch_delivery_state:
             return False
         if cut is not None and (not self.session_active or cut != self.recorder.cut_id):
             return False
@@ -2783,7 +2805,7 @@ class DictationApplication:
                 return BatchResult(job, "", "stop_phrase_only")
         def cancelled():
             return (self.closed or session.cancelled.is_set() or session.late_cancelled.is_set()
-                    or session is not self.session)
+                    or session.preview_accepted or session is not self.session)
         if cancelled():
             return BatchResult(job, text, "older_or_cancelled")
         try:
@@ -2882,6 +2904,11 @@ class DictationApplication:
         # Register all outstanding tickets before a fast worker can publish a
         # late result. From this point only GTK mutates the outstanding set.
         with session.batch.lock:
+            if session.batch_delivery == "preview" and session.batch.sealed:
+                if not session.preview_waiting and not session.batch.claimed:
+                    session.preview_waiting = True
+                    GLib.idle_add(self._begin_batch_preview, session)
+                return
             # A submitted draft cannot safely be undone for late polishing.
             ready = session.batch.take_ready(allow_local=session.batch_delivery == "paste"
                                              and not session.enter_requested)
@@ -2892,6 +2919,68 @@ class DictationApplication:
                 if session.pending_late_tickets:
                     session.delivered_batches = ready
         GLib.idle_add(self._deliver_batch_session, session, ready)
+
+    def _begin_batch_preview(self, session):
+        # Only show the sealed transcript, never a speculative partial decode.
+        batch = session.batch
+        with batch.lock:
+            if batch.cancelled or batch.claimed or self.closed:
+                return False
+            waiting = len(batch.results) < len(batch.jobs)
+            text = session.batch_draft(batch.local_results()) if waiting else ""
+        if text and session is self.session and not self._input_block(session):
+            try:
+                session.preview_grab = PreviewEnter(session.focus)
+            except Exception as exc:
+                self._log_asr_event("preview_enter_unavailable", {}, reason=type(exc).__name__)
+            hint = ("润色中 · 回车仅填入原稿 · Esc 取消" if session.preview_grab
+                    else "润色中 · 完成后一次粘贴 · Esc 取消")
+            self.banner.preview = hint + "\n" + text
+            self.banner.show_status("preview")
+            self.bubble.set_state("polishing", hint)
+        if self._poll_batch_preview(session):
+            GLib.timeout_add(15, self._poll_batch_preview, session)
+        return False
+
+    def _poll_batch_preview(self, session):
+        batch = session.batch
+        if self.closed or session.cancelled.is_set() or batch.cancelled or batch.claimed:
+            session.close_preview()
+            return False
+        with batch.lock:
+            complete = len(batch.results) == len(batch.jobs)
+        grab = session.preview_grab
+        if grab is not None:
+            if session is not self.session or self._input_block(session):
+                session.edited.set()
+                session.close_preview()
+                if session is self.session:
+                    self.banner.preview = "输入位置已变化 · 润色后复制"
+                    self.banner.show_status("notice")
+            else:
+                try:
+                    if grab.poll(complete):
+                        session.preview_accepted = True
+                        # A pressed key temporarily owns the X keyboard.
+                        # Wait for release so the target receives Shift+Insert.
+                        if grab.down():
+                            return True
+                except Exception:
+                    session.edited.set()
+                    session.close_preview()
+        if not (complete or session.preview_accepted):
+            return True
+        session.close_preview()
+        if session is self.session and session.preview_waiting:
+            # The Return hint must disappear before the clipboard transaction
+            # can spin a nested GTK loop (including automatic Enter).
+            self.banner.preview = "正在填入原稿…" if session.preview_accepted else "正在投递…"
+            self.banner.show_status("processing")
+        ready = batch.take_ready(use_preview=session.preview_accepted)
+        if ready is not None:
+            self._log_asr_event("preview_commit", {}, local=session.preview_accepted)
+            self._deliver_batch_session(session, ready)
+        return False
 
     def _late_batch_ready(self, session, result):
         ticket = result.job.ticket
@@ -3076,9 +3165,15 @@ class DictationApplication:
             guard = getattr(self, "_clipboard_guard", None)
             # An XTest dispatch or clipboard read does not prove insertion.
             # Never undo: replace only a positively identified selection.
-            if (draft is None or guard is None or guard.generation != draft.generation
-                    or not guard.owns_pending() or draft.expected != session.delivered_text):
-                reason = "unconfirmed_draft"
+            if draft is None:
+                reason = "field_unavailable" if session.field_id is None else "field_listener_unavailable"
+            elif guard is None or guard.generation != draft.generation:
+                reason = "clipboard_generation_changed"
+            elif not guard.owns_pending():
+                reason = "clipboard_ownership_changed"
+            elif draft.expected != session.delivered_text:
+                reason = "draft_mismatch"
+            if reason != "skipped":
                 copied = self._copy_blocked(session, revised)
                 return False
 
@@ -3657,7 +3752,7 @@ class DictationApplication:
                     and self.x11.focus() == focus and still_valid())
 
         session = self.session
-        replace = session.batch_delivery == "paste"
+        replace = session.batch_delivery in ("paste", "preview")
         clients = ()
         if session.enter_requested and not session.enter_blocked:
             try:
@@ -3683,7 +3778,7 @@ class DictationApplication:
             if not current():
                 self._last_paste_reason = "clipboard_changed"
                 return False
-            if replace and session.delivered_batches and not session.enter_requested:
+            if session.batch_delivery == "paste" and session.delivered_batches and not session.enter_requested:
                 session.draft_range = DraftRange.watch(session.field_id, text, generation)
             guard.mark_dispatched()
             try:
@@ -4050,6 +4145,7 @@ class DictationApplication:
             batch_session.cancelled.set()
             self._cancel_batch(batch_session)
         self.session.watch_stop.set()
+        self.session.close_preview()
         self.session.close_draft_range()
         if getattr(self, "learner", None):
             self.learner.cancel()
