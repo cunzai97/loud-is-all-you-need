@@ -17,7 +17,7 @@
 - [faster-whisper：vad.py](https://github.com/SYSTRAN/faster-whisper/blob/master/faster_whisper/vad.py) 的 VAD 默认 `speech_pad_ms=400` 对语音段边界加缓冲，说明保留音频边缘并非本项目特有做法。该参数与本项目的“按键停止后继续收音”含义不同，不应直接等同。
 - [Qwen3-ASR 推理入口](https://github.com/QwenLM/Qwen3-ASR/blob/main/qwen_asr/inference/qwen3_asr.py) 与 [输入处理](https://github.com/QwenLM/Qwen3-ASR/blob/main/qwen_asr/inference/utils.py) 提供上下文提示机制，但文本 context 不是带硬约束的词典解码器。例如 sherpa-onnx 的 hotword beam search 与此机制不同。提示越泛化越可能引入错误偏置，故使用少量相关热词并保留有效词的独立写法。
 - [Qwen3-ASR 官方评测](https://github.com/QwenLM/Qwen3-ASR#evaluation)：公开 BF16 / vLLM / greedy、未强制指定语言的测试中，1.7B、0.6B、Whisper-large-v3 的 AISHELL2 分别为 2.71%、3.15%、5.06%，Fleurs-zh 为 2.41%、2.88%、4.09%；官方表中 1.7B 离线模式平均错误率 2.69%，流式模式 3.33%。这是官方数据集和对应解码配置的结果，不是本地混合中英听写的实测结果，不能据此宣称具体用户准确率。
-- [Voxtype](https://github.com/peteonrails/voxtype) 提供原文回退思路。当前项目同样保留 ASR 本地文本，在整理超时、关键内容变化或整理失败时回退，不让润色成为未经约束的改写。
+- [Voxtype](https://github.com/peteonrails/voxtype) 提供原文回退思路。当前项目同样保留 ASR 本地文本，在整理超时、返回空文或请求失败时回退。术语、数字和否定词的保真度通过评测检查，允许模型纠正同音词。
 
 目前没有充分证据支持为了两个误识别案例直接更换 1.7B 模型；优先控制词表偏置、尾部音频和评测口径。
 

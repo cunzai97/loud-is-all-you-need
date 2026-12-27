@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 import threading
 import time
-from unittest.mock import Mock
 
 import pytest
 
@@ -353,6 +352,9 @@ def test_paste_first_still_checks_destination_and_payload(reason):
     a.x11.paste.assert_not_called()
     if reason != "readback":
         assert not server.claims
+        a._write_clipboard.assert_called_once_with("保留草稿")
+    else:
+        a._write_clipboard.assert_not_called()
 
 
 def test_first_unacknowledged_lease_cannot_be_destroyed_by_second_pair_segment():
@@ -437,7 +439,7 @@ def test_dispatched_without_read_keeps_history_and_never_replays(monkeypatch):
     a._deliver_segment(a.session, "not attempted", second, done)
     assert second == {"state": "saved", "reason": "earlier_unsent_text"}
     assert a.pending_text == "not attempted"
-    assert a._history_texts()[0] == "possibly pastednot attempted"
+    assert a._history_texts()[0] == "possibly pasted not attempted"
     a.x11.paste.assert_called_once_with(11)
     assert jobs[0][0](*jobs[0][1]) is True
     assert server.text("clipboard") == "possibly pasted"
@@ -515,3 +517,38 @@ def test_prefetch_receipt_needs_post_key_grace():
     assert not guard.can_settle()
     guard.dispatched_at = time.monotonic() - PREFETCH_QUIET - 0.01
     assert guard.can_settle()
+
+
+@pytest.mark.parametrize("stamp", [0, 1001])
+def test_enter_needs_direct_post_key_text_request(stamp):
+    backend = GtkX11Clipboard.__new__(GtkX11Clipboard)
+    backend.Gdk = SimpleNamespace(EventType=SimpleNamespace(SELECTION_REQUEST=17))
+    lease = _GtkLease(None, 42, "synthetic", clients=((0x200000, 0x1fffff),), dispatch_time=1000)
+    request = SimpleNamespace(window=42, requestor=0x200999, time=stamp)
+    backend.Gtk = SimpleNamespace(get_current_event=lambda: SimpleNamespace(type=17, selection=request))
+    data = SimpleNamespace(get_target=lambda: SimpleNamespace(name=lambda: "UTF8_STRING"))
+    backend._observe_read(lease, data, stamp, True)
+    assert not lease.direct_read_at
+    lease.waiting_for_enter = True
+    request.requestor = 0x480001
+    backend._observe_read(lease, data, stamp, True)
+    assert not lease.direct_read_at
+    request.requestor = 0x200999
+    backend._observe_read(lease, data, stamp, True)
+    assert lease.direct_read_at
+    if stamp == 0:
+        assert not lease.read_at and not lease.post_reads
+
+
+def test_disappearing_field_quits_nested_delivery_loop():
+    from unittest.mock import Mock
+
+    loop = Mock()
+    loop.is_running.side_effect = lambda: loop.run.called
+    glib = Mock()
+    glib.MainLoop.return_value = loop
+    glib.timeout_add.side_effect = lambda delay, callback: setattr(loop, "run", Mock(side_effect=callback))
+    backend = SimpleNamespace(GLib=glib)
+    ready = Mock(side_effect=[False, RuntimeError("field gone")])
+    assert not GtkX11Clipboard.wait_delivery(backend, ready, lambda: True, 1)
+    loop.quit.assert_called_once()

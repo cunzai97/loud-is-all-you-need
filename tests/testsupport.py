@@ -2,7 +2,6 @@
 from unittest.mock import Mock
 import threading
 import dictation as d
-from types import SimpleNamespace
 def app():
     a = d.DictationApplication.__new__(d.DictationApplication)
     a.session = d.Session(11)
@@ -11,6 +10,7 @@ def app():
     a.x11 = Mock()
     a.x11.active_window.return_value = 11
     a._clip_restore = {}
+    a._write_clipboard = Mock()
     a.last_text = a.pending_text = ""
     a.session_active = False
     a._stop_lock = threading.RLock()

@@ -2,3 +2,4 @@
 numpy>=1.26,<3
 webrtcvad-wheels>=2.0.14,<3
 soundfile>=0.12,<1
+Pillow>=9

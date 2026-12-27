@@ -45,6 +45,7 @@ model = None
 loaded_model_path: str | None = None
 loaded_device: str | None = None
 loaded_adapter: dict = {"version": "base", "state": "not_loaded"}
+decode_warm = False
 gpu_selection_verified=False
 gpu_identity_attestation={"attested":False,"actual_uuid":"","actual_pci":""}
 lock = threading.RLock()
@@ -54,6 +55,18 @@ app = FastAPI(title="Local Voice ASR Worker")
 class LoadRequest(BaseModel):
     model_dir: str = MODEL_PATH
     device: Literal["cpu", "cuda"] = "cuda"
+
+
+def _processor(model_path):
+    processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
+    # preprocessor_config.json 声明的是通用 WhisperFeatureExtractor，丢了
+    # Qwen3ASR 专属的 n_window 补零逻辑；1.7B 编码器硬性要求 mel 帧数
+    # % (n_window*2)==0（如 142 帧直接 ValueError）。换回专用 FE。
+    if not hasattr(processor.feature_extractor, "n_window"):
+        processor.feature_extractor = Qwen3ASRFeatureExtractor.from_pretrained(
+            model_path, local_files_only=True
+        )
+    return processor
 
 
 def load_model(model_path: str, device: str) -> None:
@@ -86,15 +99,11 @@ def load_model(model_path: str, device: str) -> None:
             from dictation_devices import attest_properties
             attestation=attest_properties(identity,pci_id,props)
             verified=True
-        unload_model()
-        processor = AutoProcessor.from_pretrained(model_path, local_files_only=True)
-        # preprocessor_config.json 声明的是通用 WhisperFeatureExtractor，丢了
-        # Qwen3ASR 专属的 n_window 补零逻辑；1.7B 编码器硬性要求 mel 帧数
-        # % (n_window*2)==0（如 142 帧直接 ValueError）。换回专用 FE。
-        if not hasattr(processor.feature_extractor, "n_window"):
-            processor.feature_extractor = Qwen3ASRFeatureExtractor.from_pretrained(
-                model_path, local_files_only=True
-            )
+        if model is not None:
+            unload_model()
+        if processor is None or loaded_model_path != model_path:
+            processor = _processor(model_path)
+            loaded_model_path = model_path
         model = AutoModelForMultimodalLM.from_pretrained(
             model_path,
             local_files_only=True,
@@ -112,10 +121,12 @@ def load_model(model_path: str, device: str) -> None:
 
 
 def unload_model() -> None:
+    global decode_warm
     global processor, model, loaded_model_path, loaded_device, loaded_adapter, gpu_selection_verified, gpu_identity_attestation
     with lock:
         gpu_selection_verified=False
         gpu_identity_attestation={"attested":False,"actual_uuid":"","actual_pci":""}
+        decode_warm = False
         was_cuda = loaded_device == "cuda"
         processor = None
         model = None
@@ -157,6 +168,7 @@ def health() -> dict:
         "actual_gpu_uuid":gpu_identity_attestation["actual_uuid"],
         "actual_gpu_pci":gpu_identity_attestation["actual_pci"],
         "loaded": model is not None,
+        "decode_warm": decode_warm,
         "model": loaded_model_path or MODEL_PATH,
         "device": loaded_device,
         "personal_adapter": dict(loaded_adapter),
@@ -182,8 +194,45 @@ def unload() -> dict:
     return health()
 
 
+def _speech_inputs(audio, context_text):
+    if context_text:
+        system_text = (
+            f"Chinese\n对话上下文（仅用于纠正同音字和专有名词，不要朗读出来）：\n{context_text}"
+        )
+    else:
+        system_text = "Chinese"
+
+    # 与 apply_transcription_request 内部完全相同的结构（消息列表的列表，
+    # transformers 5.13 靠 conversation[0] 是否为 list 判断批量），只是 system 更丰富。
+    conversations = [
+        [
+            {"role": "system", "content": [{"type": "text", "text": system_text}]},
+            {"role": "user", "content": [{"type": "audio", "audio": audio}]},
+        ]
+    ]
+    return processor.apply_chat_template(
+        conversations, tokenize=True, add_generation_prompt=True, return_dict=True
+    ).to(model.device, model.dtype)
+
+
+@app.post("/warmup")
+def warmup() -> dict:
+    """Initialize GPU kernels once per load, without recording or decoding user text."""
+    global decode_warm
+    with lock, torch.inference_mode():
+        if model is None or loaded_device != "cuda" or decode_warm:
+            return {"warmed": False}
+        # Two steps cover audio encoding, prefill and a cached decoder step.
+        inputs = _speech_inputs(np.zeros(16000, dtype=np.float32), "")
+        model.generate(**inputs, max_new_tokens=2, return_dict_in_generate=False)
+        torch.cuda.synchronize()
+        decode_warm = True
+        return {"warmed": True}
+
+
 @app.post("/transcribe")
 async def transcribe(request: Request) -> dict:
+    global decode_warm
     data = await request.body()
     if not data or len(data) % 4:
         raise HTTPException(status_code=400, detail="需要 16kHz 单声道 float32 PCM")
@@ -206,26 +255,10 @@ async def transcribe(request: Request) -> dict:
         from urllib.parse import unquote
 
         context_text = unquote(request.headers.get("x-asr-context") or "").strip()[:400]
-        if context_text:
-            system_text = (
-                f"Chinese\n对话上下文（仅用于纠正同音字和专有名词，不要朗读出来）：\n{context_text}"
-            )
-        else:
-            system_text = "Chinese"
-
-        # 与 apply_transcription_request 内部完全相同的结构（消息列表的列表，
-        # transformers 5.13 靠 conversation[0] 是否为 list 判断批量），只是 system 更丰富。
-        conversations = [
-            [
-                {"role": "system", "content": [{"type": "text", "text": system_text}]},
-                {"role": "user", "content": [{"type": "audio", "audio": audio}]},
-            ]
-        ]
-        inputs = processor.apply_chat_template(
-            conversations, tokenize=True, add_generation_prompt=True, return_dict=True
-        ).to(model.device, model.dtype)
+        inputs = _speech_inputs(audio, context_text)
         preview = request.headers.get("x-asr-preview") == "1"
         generated, decode_meta = bounded_generate(model, inputs, len(audio) / 16000, preview)
+        decode_warm = True
         meta = {**audio_meta, **decode_meta, "preview": preview,
                 "latency_ms": round((time.monotonic() - started) * 1000, 1)}
         # Anonymous technical metrics only; never log audio, prompt or transcript.
@@ -249,4 +282,21 @@ async def transcribe(request: Request) -> dict:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("ASR_SERVICE_PORT", "8766")))
+    if "--standby" in sys.argv:
+        loaded_model_path = str(Path(MODEL_PATH).expanduser().resolve())
+        processor = _processor(loaded_model_path)
+        if os.getenv("DICTATION_BACKEND") == "rocm" and torch.version.hip:
+            # Triton fingerprints its compiler (including libtriton) on first
+            # use, even with warm filesystem caches. Populate its in-process
+            # cache without invoking a GPU kernel or changing the cache key.
+            try:
+                from triton.runtime.cache import triton_key
+                triton_key()
+            except Exception as exc:
+                print(f"[asr] optional Triton preload skipped: {type(exc).__name__}", flush=True)
+        if torch.cuda.is_initialized():
+            raise RuntimeError("standby unexpectedly initialized a GPU")
+        print(f"[asr] standby pid={os.getpid()} device=uninitialized", flush=True)
+        if sys.stdin.buffer.read(1) != b"1":
+            sys.exit(0)
+    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("ASR_SERVICE_PORT", "8766")), log_level="warning")

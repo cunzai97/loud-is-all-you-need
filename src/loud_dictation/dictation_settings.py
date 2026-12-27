@@ -176,7 +176,7 @@ class SettingsDialog(Gtk.Dialog):
         scroll.set_vexpand(True)
         scroll.add(self.hotwords)
         dictionary.attach(scroll, 0, 2, 2, 1)
-        note(dictionary, 3, "确定需要的字面纠错，请使用右键「记住一处纠错」；可在纠错规则页启停和删除。")
+        note(dictionary, 3, "确定需要的字面纠错，可在纠错规则页手动添加、启停和删除，或用右键「记住一处纠错」。")
 
         rules_page = page("纠错规则")
         self.rules_changed = False
@@ -201,6 +201,20 @@ class SettingsDialog(Gtk.Dialog):
         rules_scroll.set_vexpand(True)
         rules_scroll.add(tree)
         rules_page.attach(rules_scroll, 0, 0, 2, 1)
+        add_box = Gtk.Box(spacing=6)
+        self.rule_pattern = Gtk.Entry()
+        self.rule_pattern.set_placeholder_text("填写实际识别到的词")
+        self.rule_replacement = Gtk.Entry()
+        self.rule_replacement.set_placeholder_text("填写希望使用的写法")
+        self.rule_add = Gtk.Button(label="添加纠错")
+        self.rule_pattern.connect("activate", self.add_rule)
+        self.rule_replacement.connect("activate", self.add_rule)
+        self.rule_add.connect("clicked", self.add_rule)
+        add_box.pack_start(self.rule_pattern, True, True, 0)
+        add_box.pack_start(Gtk.Label(label="→"), False, False, 0)
+        add_box.pack_start(self.rule_replacement, True, True, 0)
+        add_box.pack_start(self.rule_add, False, False, 0)
+        rules_page.attach(add_box, 0, 1, 2, 1)
         delete = Gtk.Button(label="删除所选纠错")
         delete.set_sensitive(False)
 
@@ -216,8 +230,8 @@ class SettingsDialog(Gtk.Dialog):
 
         tree.get_selection().connect("changed", selection_changed)
         delete.connect("clicked", delete_rule)
-        rules_page.attach(delete, 0, 1, 2, 1)
-        note(rules_page, 2, "字面纠错会直接改变识别文本。不要将合法的 TypeScript 整体替换成 Testchip。新增纠错仍通过悬浮球右键入口。")
+        rules_page.attach(delete, 0, 2, 2, 1)
+        note(rules_page, 3, "字面纠错会直接改变识别文本。不要将合法的 TypeScript 整体替换成 Testchip。可在上方填写后点「添加纠错」，保存设置后生效；也可用悬浮球右键「记住一处纠错」。{num} 可匹配数字。")
 
         polish = page("AI 整理", scrollable=True)
         llm = prefs.get("llm_polish", {})
@@ -258,7 +272,7 @@ class SettingsDialog(Gtk.Dialog):
         delivery = llm.get("batch_delivery")
         self.batch_delivery.set_active_id(delivery if delivery in ("copy", "paste") else "session")
         row(polish, 8, "批量模式投递", self.batch_delivery)
-        self.batch_delivery.set_tooltip_text("粘贴优先会先贴本地稿，并覆盖原有图片、文件列表或富文本。后台润色完成后，在未切窗口/焦点/未敲键盘时会自动 Ctrl+Z 替换（动鼠标不中断）；否则保留在右键菜单供复制。")
+        self.batch_delivery.set_tooltip_text("粘贴优先会先贴本地稿，并覆盖原有图片、文件列表或富文本。仅当能确认原输入框中本次插入的文字和准确选区时，才自动替换本地稿。无法确认、切换输入框或修改正文后，只复制润色稿，不发送撤销键。")
         from dictation_polish import LIGHT_STYLE_PROMPT
         self.polish_style = Gtk.ComboBoxText()
         self.polish_style.append("light", "内置 AI 编程润色（保结构去口癖）")
@@ -298,7 +312,7 @@ class SettingsDialog(Gtk.Dialog):
             self.context_chars.set_sensitive(not enabled)
         self.segment_mode.connect("changed", batch_widgets)
         batch_widgets()
-        note(polish, 11, "按字数模式：ASR 一直独立运行并预览，约达到字数才异步整理（优先句尾；超长单段保留原稿），停止后一次尝试输入整次文稿。短话只整理一次；5秒超时、队满或失败保留本地文字。此模式不预热、不额外全文复核、不扩展前批上下文；复制模式不发粘贴键。成功发键不等于目标应用确认，需核对；不会把实时整理稿当作训练金标。")
+        note(polish, 11, "按字数模式：ASR 一直独立运行并预览，约达到字数才异步整理（优先句尾；超长单段保留原稿），停止后一次尝试输入整次文稿。短话只整理一次；超过设置的等待时间、队满或失败时保留本地文字。此模式不预热、不额外全文复核、不扩展前批上下文；复制模式不发粘贴键。成功发键不等于目标应用确认，需核对；不会把实时整理稿当作训练金标。")
         note(polish, 12, "双段会延后上一段到下句出现；停止录音时提交剩余段。超时保留已有可信文字，已经提交的文字不会被自动覆盖。全文候选经核对后右键复制（最多4000字）。只有确认的本机服务或在纠错服务页明确授权接收同次前文／全文的服务才会收到扩展文本；回环地址也可能转发到云端。")
         from dictation_endpoint_ui import EndpointPage
         self.endpoints = EndpointPage(prefs,self)
@@ -344,11 +358,46 @@ class SettingsDialog(Gtk.Dialog):
             from dictation_corpus_storage_ui import CorpusStoragePage
             self.corpus_storage=CorpusStoragePage(corpus,self,store.path.parent)
             tabs.append_page(self.corpus_storage,Gtk.Label(label="语料存储"))
+        from dictation_companion_ui import CompanionPage
+        self.companion_page = CompanionPage(prefs)
+        tabs.append_page(self.companion_page, Gtk.Label(label="桌宠与唤醒"))
         self.show_all()
 
     def _toggle_rule(self, _renderer, path):
         self.rules[path][0] = not self.rules[path][0]
         self.rules_changed = True
+
+    def add_rule(self, *_args):
+        pattern = self.rule_pattern.get_text().strip()
+        replacement = self.rule_replacement.get_text().strip()
+        if not pattern:
+            self.status.set_text("纠错规则需要填写识别词")
+            return
+        if not replacement:
+            self.status.set_text("纠错规则需要填写替换为的内容")
+            return
+        if pattern == replacement:
+            self.status.set_text("识别词和替换内容不能相同")
+            return
+        if pattern == "{num}" or pattern.count("{num}") > 1:
+            self.status.set_text("识别词中的 {num} 最多使用一次，且不能单独使用")
+            return
+        for row in self.rules:
+            if row[1] == pattern:
+                row[2] = replacement
+                row[0] = True
+                row[3] = {**row[3], "pattern": pattern, "replacement": replacement, "enabled": True}
+                verb = "已更新"
+                break
+        else:
+            self.rules.append([True, pattern, replacement,
+                               {"pattern": pattern, "replacement": replacement,
+                                "enabled": True, "literal_word": True}])
+            verb = "已添加"
+        self.rules_changed = True
+        self.rule_pattern.set_text("")
+        self.rule_replacement.set_text("")
+        self.status.set_text(f"{verb}纠错规则：{pattern} → {replacement}（保存后生效）")
 
     def edit(self):
         while self.run() == Gtk.ResponseType.OK:
@@ -400,6 +449,10 @@ class SettingsDialog(Gtk.Dialog):
                     record, _group, _release, labels, _groups = self.history_editor.validate_all(self.record_key.get_text(), proposed)
                     if not self.history_editor.locked:changes["record_hotkey"] = record
                     changes["history_hotkeys"] = list(labels)
+                if hasattr(self, "companion_page"):
+                    comp_cfg, wake_cfg = self.companion_page.values()
+                    changes["companion"] = comp_cfg
+                    changes["wake_word"] = wake_cfg
                 proposed=self.corpus_storage.proposed() if hasattr(self,"corpus_storage") else None
                 if proposed:
                     corpus_cfg,corpus_data=proposed

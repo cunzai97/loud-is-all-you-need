@@ -617,3 +617,18 @@ def test_batch_staged_raw_keeps_normally_sealed_previous_session_during_quick_st
         assert r["pcm_sha256"]==hashlib.sha256(old_audio).hexdigest()
         assert r["gold"]=="" and r["candidate"]==""
     finally:c.close()
+
+
+def test_interrupted_capture_never_enters_training(tmp_path):
+    db = ds(tmp_path)
+    c = d.Collector(db)
+    try:
+        c.enable(True)
+        s = session()
+        save(c, s, wave())
+        s.mic_interrupted = True
+        c.finish(s)
+        c.tasks.join()
+        assert not db.list() and not c.active and not c.waiting
+    finally:
+        c.close()

@@ -71,6 +71,15 @@ def _owner(profile_root):
         page.write_text('''<!doctype html><title>Slash Synthetic Chrome</title>
 <div id="edit" contenteditable="true" style="width:700px;height:200px;border:1px solid"></div>
 <input id="other"><script>window.pastes=[];
+window.enters=[];
+window.undos=0;
+document.addEventListener("keydown", e=>{
+  if(e.ctrlKey && e.key.toLowerCase()==="z")window.undos++;
+  if(e.key==="Enter"){e.preventDefault();enters.push([e.target.id,e.target.textContent]);}
+});
+window.clicks=window.wheels=0;
+document.getElementById("edit").addEventListener("click",()=>window.clicks++);
+document.getElementById("edit").addEventListener("wheel",()=>window.wheels++);
 document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipboardData.getData("text/plain")));
 </script>''', encoding="utf-8")
         read_fd, write_fd = os.pipe()
@@ -79,7 +88,7 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                                   pass_fds=(write_fd,), stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL)
         os.close(write_fd)
-        chrome = guard = controller = None
+        chrome = guard = controller = bus = tracker = None
         try:
             assert select.select([read_fd], [], [], 8)[0]
             number = os.read(read_fd, 32).decode().strip()
@@ -93,6 +102,17 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
             for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY",
                         "ALL_PROXY", "WAYLAND_DISPLAY", "XAUTHORITY", "IBUS_ADDRESS"):
                 env.pop(key, None)
+            # Use a fresh accessibility bus too. Never connect to the desktop.
+            env.pop("AT_SPI_BUS_ADDRESS", None)
+            env.pop("NO_AT_BRIDGE", None)
+            bus = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+                                   env=env, stdout=subprocess.PIPE, text=True, start_new_session=True)
+            env["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().strip()
+            assert env["DBUS_SESSION_BUS_ADDRESS"]
+            # Enable accessibility only in this disposable D-Bus session.
+            subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+                            "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set",
+                            "org.a11y.Status", "ScreenReaderEnabled", "<true>"], env=env, check=True)
             # GTK must be imported only after the *new* display is installed.
             os.environ.clear()
             os.environ.update(env)
@@ -105,7 +125,7 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                     "--disable-sync", "--disable-extensions", "--disable-component-update",
                     "--disable-default-apps", "--disable-gpu", "--disable-dev-shm-usage",
                     "--disable-breakpad", "--password-store=basic", "--ozone-platform=x11",
-                    "--no-proxy-server", page.as_uri(),
+                    "--force-renderer-accessibility=complete", "--no-proxy-server", page.as_uri(),
                 ], env=env, stdout=out, stderr=out, start_new_session=True)
             port_file = p / "profile" / "DevToolsActivePort"
             deadline = time.monotonic() + 20
@@ -133,9 +153,13 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 while js("document.title") != "Slash Synthetic Chrome" and time.monotonic() < until:
                     time.sleep(.1)
                 assert js("document.title") == "Slash Synthetic Chrome"
-                xid = int(subprocess.check_output(["xdotool", "search", "--onlyvisible", "--name",
-                                                    "Slash Synthetic Chrome"],
-                                                   env=env, text=True).splitlines()[-1])
+                for _ in range(20):
+                    search = subprocess.run(["xdotool", "search", "--onlyvisible", "--name",
+                                             "Slash Synthetic Chrome"], env=env, capture_output=True, text=True)
+                    if search.returncode == 0 and search.stdout.strip():
+                        break
+                    time.sleep(.1)
+                xid = int(search.stdout.splitlines()[-1])
                 subprocess.run(["xdotool", "windowfocus", "--sync", str(xid)],
                                env=env, check=True, timeout=3)
 
@@ -163,6 +187,8 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 primary.set_text("old primary", -1)
                 guard = ClipboardGuard(GtkX11Clipboard(Gtk, Gdk, GLib))
                 a = app_fixture()
+                del a._write_clipboard
+                a.field_focus = tracker = d.FieldFocus()
                 a.x11 = controller
                 a._clipboard_guard = guard
                 a._init_batch_runtime()
@@ -242,8 +268,24 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 three, expected3, _ = session(["焦点已经改变。"], focus_changed=True)
                 assert three.batch_delivery_state == "saved" and three.unsent_parts == [expected3]
                 assert dom() == {"text": "", "pastes": []}
-                assert clip.wait_for_text() == "USER-NEW"
-                print("focus changed: no paste; exact unsent candidate retained", True, flush=True)
+                assert clip.wait_for_text() == expected3 and primary.wait_for_text() == "old primary"
+                print("window changed: copied without pasting", True, flush=True)
+
+                js('document.getElementById("other").focus()')
+                pump(.5)
+                focus()
+                pump(.5)
+                s = a.session = d.Session(xid, focus=controller.focus(), field_id=tracker.current)
+                assert s.field_id, "no field-level focus event"
+                js('document.getElementById("other").focus()')
+                pump(.4)
+                assert controller.focus() == s.focus and tracker.current != s.field_id and tracker.current
+                result = {}
+                a._deliver_segment(s, "同窗换框", result, d.threading.Event())
+                assert result == {"state": "saved", "reason": "focus_changed"}
+                assert clip.wait_for_text() == "同窗换框" and js("other.value") == ""
+                assert dom() == {"text": "", "pastes": []}
+                print("same XID, different field: copied without paste", True, flush=True)
 
                 rich = Gtk.Invisible.new_for_screen(Gdk.Display.get_default().get_default_screen())
                 rich.realize()
@@ -274,17 +316,154 @@ document.getElementById("edit").addEventListener("paste",e=>pastes.push(e.clipbo
                 assert not reads
                 print("paste-first: rich owner replaced, long text exact, one event", True, flush=True)
 
+                # Exercise the real keyboard watcher, XTest mouse buttons, GTK
+                # clipboard and actual browser undo stack on the private display.
+                def mouse_activity():
+                    before = js("clicks+wheels")
+                    y = js("outerHeight-innerHeight+80")
+                    subprocess.run(["xdotool", "mousemove", "--window", str(xid), "70", str(y),
+                                    "mousedown", "1", "sleep", "0.10", "mouseup", "1",
+                                    "mousedown", "4", "sleep", "0.10", "mouseup", "4"],
+                                   env=env, check=True, timeout=4)
+                    pump(.15)
+                    assert js("clicks+wheels") >= before + 2
+                    assert js("document.activeElement.id") == "edit"
+
+                for mode, typing in (("session", False), ("paste", False), ("paste", True)):
+                    focus()
+                    pump(.2)
+                    assert tracker.current
+                    b = BatchSession()
+                    s = a.session = d.Session(xid, focus=controller.focus(), segment_mode="batch",
+                                              batch=b, batch_delivery=mode, segment_counter=1, field_id=tracker.current)
+                    a._batch_register(s)
+                    a._start_input_watch(s)
+                    pump(.1)
+                    mouse_activity()
+                    assert not s.edited.is_set()
+                    draft = "检查这个项目"
+                    b.add(Piece(1, draft, draft))
+                    job = b.seal()[0]
+                    if mode == "session":
+                        b.resolve(Result(job, draft, "off"))
+                    a._maybe_complete_batch(s)
+                    pump(.45)
+                    assert dom() == {"text": draft, "pastes": [draft]}, (mode, dom())
+                    if mode == "paste":
+                        mouse_activity()
+                        assert not s.edited.is_set()
+                        if typing:
+                            subprocess.run(["xdotool", "keydown", "a", "sleep", "0.10", "keyup", "a"],
+                                           env=env, check=True, timeout=4)
+                            pump(.15)
+                            assert s.edited.is_set()
+                            before = dom()
+                            assert "a" in before["text"]
+                        edited = draft + "。"
+                        a._late_batch_ready(s, Result(job, edited, "ok"))
+                        pump(.6)
+                        if typing:
+                            assert dom() == before and clip.wait_for_text() == edited
+                            print("keyboard edit preserved, late polish copied", True, flush=True)
+                        else:
+                            assert dom() == {"text": edited, "pastes": [draft, edited]}, dom()
+                            assert a._history_texts()[0] == edited
+                    assert s.watch_stop.is_set()
+                    print(mode, "click + wheel, focus retained, exact browser text", True, flush=True)
+
+                for case in ("accepted", "rejected", "changed", "selection", "second_rejected"):
+                    focus()
+                    js('document.execCommand("insertText",false,"已有内容")')
+                    if case == "rejected":
+                        js('edit.addEventListener("paste", e=>e.preventDefault(),{once:true}); true')
+                    pump(.25)
+                    b = BatchSession()
+                    s = a.session = d.Session(xid, focus=controller.focus(), field_id=tracker.current,
+                                              segment_mode="batch", batch=b, batch_delivery="paste",
+                                              segment_counter=1)
+                    a._batch_register(s)
+                    a._start_input_watch(s)
+                    draft, revised = "插入的初稿", "修改后的稿子。"
+                    b.add(Piece(1, draft, draft))
+                    job, = b.seal()
+                    a._maybe_complete_batch(s)
+                    pump(.45)
+                    if case == "changed":
+                        js('document.execCommand("insertText",false,"新增")')
+                    elif case == "selection":
+                        js('getSelection().setBaseAndExtent(edit.firstChild,0,edit.firstChild,2); true')
+                    elif case == "second_rejected":
+                        js('edit.addEventListener("paste", e=>e.preventDefault(),{once:true}); true')
+                    pump(.25)
+                    before = dom()
+                    assert before["pastes"] == [draft], before
+                    assert before["text"] == "已有内容" + ("" if case == "rejected" else draft) + (
+                        "新增" if case == "changed" else ""), before
+                    a._late_batch_ready(s, Result(job, revised, "ok"))
+                    pump(.8)
+                    if case == "accepted":
+                        assert dom() == {"text": "已有内容" + revised, "pastes": [draft, revised]}, dom()
+                        assert s.recognized == [revised]
+                    else:
+                        if case == "second_rejected":
+                            before["pastes"].append(revised)
+                        assert dom() == before and clip.wait_for_text() == revised, dom()
+                        assert s.recognized == [draft]
+                    assert js("undos") == 0 and s.draft_range is None
+                    print("draft range", case, "no undo", flush=True)
+
+                focus()
+                pump(.2)
+                b = BatchSession()
+                s = a.session = d.Session(xid, focus=controller.focus(), field_id=tracker.current,
+                                          segment_mode="batch", batch=b, batch_delivery="paste",
+                                          segment_counter=1, auto_enter=True, wake_stop_triggered=True,
+                                          wake_stop_phrases=("好了小鱼",))
+                a.prefs.get.return_value.update(wake_word={"auto_enter": True}, llm_polish={"enabled": True})
+                a._batch_register(s)
+                a._start_input_watch(s)
+                assert s.field_id
+                b.add(Piece(1, "这是初稿好了小玉", "这是初稿好了小玉"))
+                job, = b.seal()
+                a._maybe_complete_batch(s)
+                pump(.3)
+                assert dom() == {"text": "", "pastes": []} and js("enters") == []
+                final = "这是润色后的文稿。"
+                b.resolve(Result(job, final, "ok"))
+                a._maybe_complete_batch(s)
+                pump(.6)
+                print("voice STOP", guard.receipt_counts(), dom(), js("enters"), flush=True)
+                assert dom() == {"text": final, "pastes": [final]}
+                assert js("enters") == [["edit", final]] and s.enter_status == "sent"
+
+                # A page may read the clipboard and then reject the paste.
+                # Sending Enter here could submit a pre-existing draft.
+                js('edit.textContent="已有文字"; edit.addEventListener("paste",'
+                   ' e=>e.preventDefault(),{once:true}); true')
+                pump(.2)
+                s = a.session = d.Session(xid, focus=controller.focus(), field_id=tracker.current,
+                                          segment_mode="batch", batch_delivery="paste",
+                                          auto_enter=True, wake_stop_triggered=True)
+                assert s.field_id and a._paste_session_text("被网页拦截的文字", xid)
+                pump(.3)
+                assert dom() == {"text": "已有文字", "pastes": [final, "被网页拦截的文字"]}
+                assert js("enters") == [["edit", final]] and s.enter_status == "skipped"
+                print("rejected paste: existing text retained, no extra Enter", flush=True)
+
                 focus()
                 five, _, _ = session(["已经取消。"], cancel=True)
                 assert js("pastes.length") == 0 and not five.recognized
                 print("cancel: no paste", True, flush=True)
         finally:
+            if tracker:
+                tracker.close()
             if guard:
                 guard.leave_current()
             if controller:
                 controller.close()
             _stop(chrome, group=True)
             os.close(read_fd)
+            _stop(bus, group=True)
             _stop(server)
 
 

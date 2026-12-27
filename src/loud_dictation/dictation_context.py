@@ -16,6 +16,8 @@ import re
 import time
 import unicodedata
 
+from dictation_batch import join_text
+
 MAX_CONTEXT_CHARS = 2400
 MAX_FULL_CHARS = 4000
 MAX_REVIEW_SEGMENTS = 128
@@ -225,7 +227,7 @@ def full_review_safe(parts, candidate):
 
     if not isinstance(candidate, str) or not parts:
         return False
-    original = "".join(parts)
+    original = join_text(parts)
     if not safe_polish(original, candidate):
         return False
     before, after = _compact(original), _compact(candidate)
@@ -273,7 +275,7 @@ def run_final_review(session_review, polisher, cfg, slots, cancelled=lambda: Fal
 
     def worker():
         try:
-            original = "".join(parts)
+            original = join_text(parts)
             result = polisher.review(
                 original,
                 cfg,
@@ -316,7 +318,7 @@ def run_final_review(session_review, polisher, cfg, slots, cancelled=lambda: Fal
         if status == "ok":
             if not full_review_safe(parts, text):
                 status = "guarded"
-            elif text == "".join(parts):
+            elif text == join_text(parts):
                 status = "unchanged"
         if cancelled() or time.monotonic() >= deadline:
             abandoned.set()

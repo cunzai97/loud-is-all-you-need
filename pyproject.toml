@@ -13,8 +13,9 @@ requires-python = ">=3.10"
 package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "modules/desktop_pet"]
+include = ["loud_dictation*", "loud_pet*"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src/loud_dictation", "."]
-testpaths = ["tests"]
+pythonpath = ["src/loud_dictation", "modules/desktop_pet", "."]
+testpaths = ["tests", "modules/desktop_pet/tests"]

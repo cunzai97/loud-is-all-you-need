@@ -27,5 +27,5 @@ jobs:
       - name: Offline synthetic regression on virtual X11
         run: |
           bash -n dictation.sh
-          xvfb-run -a .venv/bin/python -m pytest -p no:cacheprovider -q tests
+          xvfb-run -a .venv/bin/python -m pytest -p no:cacheprovider -q tests modules/desktop_pet/tests
           DISPLAY= ./dictation.sh --help

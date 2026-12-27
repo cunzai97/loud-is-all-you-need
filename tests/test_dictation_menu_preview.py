@@ -112,3 +112,44 @@ def test_actual_gtk_four_history_entries_snapshot_and_complete_clipboard(monkeyp
     pending[0].activate()
     clip.set_text.assert_called_with(values[-1][20:], -1)
     menu.destroy()
+
+
+@pytest.mark.parametrize("width", [208, 224])
+def test_pet_size_menu_exact_selection_and_activation(monkeypatch, width):
+    import dictation as app
+
+    gtk = Mock()
+    items = {}
+    def check_item(label):
+        item = Mock()
+        items[label] = item
+        return item
+    gtk.CheckMenuItem.side_effect = check_item
+    monkeypatch.setattr(app, "Gtk", gtk)
+    a = app.DictationApplication.__new__(app.DictationApplication)
+    a.asr = NS(device="cpu", process=None)
+    a.asr_ready = a._asr_unloading = a._asr_warming = False
+    a.session_active = a._pending_stop_active = False
+    a.asr_idle_seconds = 60
+    a.hotkey_label = "Ctrl+O"
+    a.silence_ms = 1200
+    a.last_text = a.pending_text = a._recovered_text = ""
+    a._recent_sessions = ()
+    a._asr_busy = lambda: False
+    a._prune_failed_audio = lambda: ()
+    a.segments = queue.Queue()
+    a.session = app.Session(None)
+    a.bubble = Mock(active_mode="pet")
+    a.prefs = Mock()
+    saved = {"companion": {"size": width}}
+    a.prefs.get.return_value = saved
+    a.prefs.update_settings.side_effect = saved.update
+    a.show_menu(None)
+    a.prefs.update_settings.assert_not_called()
+    items["中（208 px）"].set_active.assert_called_once_with(width == 208)
+    item = items["大（272 px）"]
+    signal, callback = item.connect.call_args.args
+    assert signal == "activate"
+    callback(item)
+    a.prefs.update_settings.assert_called_once_with({"companion": {"size": 272}})
+    a.bubble.apply_companion_settings.assert_called_once_with({"size": 272})

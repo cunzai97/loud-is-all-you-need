@@ -73,6 +73,18 @@ def test_dictionary(tmp_path):
     assert p.echoes_terms("React, Vue, Vite, pnpm", ["React", "Vue", "Vite", "pnpm"])
 
 
+def test_literal_corrections_are_personal_and_persist_across_reloads(tmp_path):
+    store = p.PrefsStore(tmp_path / "prefs.json")
+    assert not store.get()["correction_rules"]
+    for text in ("我想学习绘画。", "我之前问过你。"):
+        assert p.apply_correction_rules(text, store.get()["correction_rules"]) == text
+    rules = [{"pattern": "绘画", "replacement": "会话", "enabled": True}]
+    store.update_settings({"correction_rules": rules})
+    saved = p.PrefsStore(store.path).get()
+    assert p.apply_correction_rules("新开的绘画", saved["correction_rules"]) == "新开的会话"
+    assert not p.DEFAULT_PREFS["correction_rules"]
+
+
 def test_failover(monkeypatch):
     llm = p.LLMPolisher()
     cfg = {
@@ -185,6 +197,7 @@ def app():
     a.x11 = Mock()
     a.x11.active_window.return_value = 11
     a._clip_restore = {}
+    a._write_clipboard = Mock()
     a.last_text = a.pending_text = ""
     a.session_active = False
     a._stop_lock = threading.RLock()
@@ -659,6 +672,7 @@ def test_rapid_stop_start_flushes_old_audio_and_stale_drain_does_not_stop_new_se
     a.recorder.process = Mock()
     a.recorder.process.poll.return_value = None
     old = a.session
+    a._start_input_watch = Mock()
     a.recorder.start(old)
     for _ in range(25):
         a.recorder._handle_frame(_test_pcm(1000, 1), True, .3)
@@ -695,8 +709,56 @@ def test_delivery_reason_and_full_copy_never_pastes(monkeypatch):
     monkeypatch.setattr(d, "Gdk", NS(SELECTION_CLIPBOARD="c"))
     monkeypatch.setattr(d, "Gtk", NS(Clipboard={"c": clip}))
     a._restore_clipboards = Mock()
+    a._write_clipboard.assert_called_once_with("第二段。")
+    del a._write_clipboard
     a._copy_session_text(a.session)
     clip.set_text.assert_called_once_with("第一段。第二段。", -1)
     assert a._paste_text.call_count == 1 and a.pending_text == "第二段。"
     a._return_to_ready()
     assert "待取回文字" in a.bubble.set_state.call_args.args[1]
+
+
+@pytest.mark.parametrize("changed", ["same", "device", "model", "policy", "exited"])
+def test_standby_only_activates_for_revalidated_configuration(monkeypatch, changed):
+    client = d.ASRClient(Path("/tmp/synthetic"), 17987)
+    amd = gpu.GPU("rocm", "GPU-aaa", "0000:01:00.0", "AMD", 12000, 9000, "GPU-aaa", arch="gfx1100")
+    cuda = gpu.GPU("cuda", "GPU-bbb", "0000:02:00.0", "NV", 12000, 9000, "GPU-bbb")
+    monkeypatch.delenv("DICTATION_ASR_STANDBY", raising=False)
+    monkeypatch.setattr(d, "available_ram_mib", lambda: 16000)
+    monkeypatch.setattr(d, "discover_devices", lambda: [cuda, amd])
+    monkeypatch.setattr(d, "eligible", lambda pref, cfg, devices: gpu.eligible(pref, cfg, devices, {}))
+    standby = Mock()
+    standby.poll.return_value = None
+    client._spawn_worker = Mock(side_effect=[standby, Mock()])
+    client.prepare_standby()
+    client._spawn_worker.assert_called_once_with(amd, standby=True)
+    assert client.process is None and not standby.stdin.write.called
+    client._gpu = amd
+    if changed == "device":
+        client._gpu = cuda
+    elif changed == "model":
+        client.model_path = Path("/tmp/other")
+    elif changed == "policy":
+        client.device_policy["cpu_threads"] += 1
+    elif changed == "exited":
+        standby.poll.return_value = 1
+    client._start_worker()
+    assert client._standby is None
+    if changed == "same":
+        standby.stdin.write.assert_called_once_with(b"1")
+        assert client.process is standby
+    else:
+        assert client.process is not standby and not standby.stdin.write.called
+        standby.wait.assert_called_once()
+    client.close()
+
+
+def test_standby_respects_low_memory_and_opt_out(monkeypatch):
+    client = d.ASRClient(Path("/tmp/synthetic"), 17987)
+    client._spawn_worker = Mock()
+    monkeypatch.setattr(d, "available_ram_mib", lambda: 256)
+    client.prepare_standby()
+    monkeypatch.setattr(d, "available_ram_mib", lambda: 16000)
+    monkeypatch.setenv("DICTATION_ASR_STANDBY", "0")
+    client.prepare_standby()
+    client._spawn_worker.assert_not_called()

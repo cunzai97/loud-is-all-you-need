@@ -161,9 +161,10 @@ def test_auto_retry_missing_middle_and_explicit_repair_never_pastes_twice(monkey
         close(a, ts)
 
 
-def test_stop_does_not_wait_for_ai_or_allow_late_replacement(monkeypatch):
+def test_stop_pastes_immediately_and_schedules_one_late_replacement(monkeypatch):
     a = batch_app(monkeypatch, ["先检查版图"], delivery="paste")
     a.session.batch_cfg["wait_ms"] = 5000
+    d.GLib.timeout_add = Mock()
     unblock = threading.Event()
     def late(*args, **kw):
         unblock.wait(4)
@@ -178,6 +179,8 @@ def test_stop_does_not_wait_for_ai_or_allow_late_replacement(monkeypatch):
         unblock.set()
         spin_until(lambda: not a._batch_queue.unfinished_tasks)
         assert a.session.late_edits == {0: "先检查版图。"}
+        assert not a.session.pending_late_tickets
+        assert d.GLib.timeout_add.call_args.args[1:] == (a._apply_late_batch_edit, a.session, True)
         assert a._fixture_paste.call_count == 1
     finally:
         unblock.set()

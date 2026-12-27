@@ -48,6 +48,7 @@ def _consumer():
     displays = []
     entry.connect("changed", lambda e: print(json.dumps({"entry": e.get_text()}, ensure_ascii=False),
                                             flush=True))
+    entry.connect("activate", lambda e: print(json.dumps({"enter": e.get_text()}), flush=True))
 
     def command(*_):
         value = sys.stdin.readline().strip()
@@ -244,6 +245,20 @@ def _owner():
             for code in ("C", "P"):
                 send(target, code)
                 assert json.loads(line(target)) == long_text
+
+            # With no AT-SPI field identity, require a real read by the
+            # focused X11 client before emitting a single Return.
+            from unittest.mock import Mock
+            application.prefs = Mock()
+            application.prefs.get.return_value = {"wake_word": {"auto_enter": True},
+                                                  "llm_polish": {"enabled": True}}
+            session.auto_enter = session.wake_stop_triggered = True
+            final = "最后的润色稿。"
+            assert application._paste_session_text(final, target_xid)
+            expected = "".join(parts) + long_text + final
+            assert json.loads(line(target)) == {"entry": expected}
+            assert json.loads(line(target)) == {"enter": expected}
+            assert session.enter_status == "sent"
         finally:
             controller.close()
     finally:

@@ -948,6 +948,9 @@ class Collector:
             rec = self.active.pop(session.training_id, None)
             if not rec or not self.enabled or self.closed or session.cancelled.is_set():
                 return
+            if getattr(session, "mic_interrupted", False):
+                self.status = "麦克风曾断开，本次音频未留存"
+                return
             if not rec[3]:
                 return
             if self.waiting + rec[1] > MAX_WAITING_BYTES or self.tasks.full():

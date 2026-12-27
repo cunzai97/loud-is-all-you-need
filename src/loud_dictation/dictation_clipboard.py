@@ -379,6 +379,26 @@ class ClipboardGuard:
         except Exception:
             return False
 
+    def wait_for_enter(self, valid, inserted, timeout=DELIVERY_TIMEOUT):
+        """Watch only this persistent paste. Never change restoration evidence."""
+        leases = [item.lease for item in self.pending.values()]
+        if not self.persistent or not self.dispatched or not leases:
+            return False
+
+        def ready():
+            latest = max(lease.direct_read_at for lease in leases)
+            return bool(latest and time.monotonic() - latest >= DELIVERY_QUIET and inserted())
+
+        try:
+            for lease in leases:
+                lease.waiting_for_enter = True
+            return bool(self.backend.wait_delivery(ready, valid, timeout))
+        except Exception:
+            return False
+        finally:
+            for lease in leases:
+                lease.waiting_for_enter = False
+
     def settle_late(self, generation):
         """Called only on the UI thread; stale generations never touch clipboard."""
         if generation != self.generation or not self.dispatched:
@@ -411,6 +431,9 @@ class _GtkLease:
     foreign_reads: int = 0
     unclassified_reads: int = 0
     request_evidence: tuple | None = None
+    waiting_for_enter: bool = False
+    direct_read_at: float = 0.0
+    enter_probe: tuple | None = None
 
 
 class _XResClient(ctypes.Structure):
@@ -650,10 +673,15 @@ class GtkX11Clipboard:
         stopped = [False]
 
         def poll():
-            if ready():
-                result[0] = True
-            elif still_owned() and time.monotonic() < expires:
-                return True
+            try:
+                if ready():
+                    result[0] = True
+                elif still_owned() and time.monotonic() < expires:
+                    return True
+            except Exception:
+                # An accessible target may disappear during a selection
+                # request. Always quit the nested loop on a failed probe.
+                result[0] = False
             stopped[0] = True
             if loop.is_running():
                 loop.quit()
@@ -719,6 +747,16 @@ class GtkX11Clipboard:
             target = data.get_target().name()
             if not plain_targets((target,)):
                 return
+            # Chromium uses X11 CurrentTime (0). Only accept a direct target
+            # request observed during the post-key wait, never a helper,
+            # manager or prefetch. Leave normal clipboard restoration strict.
+            if lease.waiting_for_enter and lease.dispatch_time:
+                kind = self._request_kind(requestor, lease.clients)
+                lease.enter_probe = (timestamp, request_time, lease.dispatch_time, kind, target)
+                if (timestamp == request_time
+                        and (timestamp == 0 or _time_after(timestamp, lease.dispatch_time))
+                        and kind == "client"):
+                    lease.direct_read_at = time.monotonic()
             if (timestamp != request_time
                     or not _time_after(timestamp, lease.claim_time or lease.dispatch_time)):
                 lease.unclassified_reads += 1

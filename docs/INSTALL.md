@@ -30,6 +30,8 @@ python3 -m venv .venv-asr-hf
 - **GPU**：在「计算设备」选择策略、物理卡与最低显存余量（至少 2048 MiB）、额外预算或 CPU 线程。CUDA 需要匹配驱动和 PyTorch。ROCm 需准备与 ASR Python 同版本的独立虚拟环境，默认目录 `.venv-asr-rocm`；在设置指定其目录或设置 `SLASH_ROCM_VENV`。设备识别和已加载身份须一致；未有证据的 ROCm 架构默认不选，可自行开启试验。尊重现有可见设备掩码，不等于消费级/多GPU全部已验证。显式 `--asr-device cpu` 用于排查，CPU 速度依设备而异。
 - **纠错与上下文**：可配置 OpenAI 兼容文本服务，建议先用本机回环地址和明确的模型 ID。默认关闭。当前段、滚动双段与最后全文复核可以选择；必须为具体路由显式允许同次上文和全文，才会发送这些内容。切换地址后重新确认。环回地址也可能转发云端；不要把 API key 写入仓库或 issue。
 - **文本历史**：默认关闭。如果希望积累文本历史做词表建议，在右键设置的「文本记录」页勾选保存转写正文并保存；关闭后不再新增，已有文件不被删除。会话内的复制与持久文本历史互不依赖。
+- **空闲预加载**。在可用内存至少 4 GiB 时，启动和自动卸载后会用独立进程预先导入运行库并准备分词器。待机约占 1 GiB 内存，不加载权重、不监听端口。触发录音后会重新检查可用显存和物理卡，再加载模型。手动卸载后不自动预加载。设置 `DICTATION_ASR_STANDBY=0` 可关闭。日志中的 `startup_ms` 和 `load_ms` 分别记录启动服务和加载校验耗时，首次解码另计。
+- **短句响应**。默认 Ctrl+Alt 在松开组合键时确认录音，避免误触其他组合键。新加载的 GPU 模型在录音时用一秒静音做两步预热，结果直接丢弃，不进入历史、剪贴板或训练数据。模型已热、已停止录音或真实音频已排队时跳过。日志中的 `decode_warm` 记录预热耗时，`recording` 表示预热结束时是否仍在录音。`asr_lock_wait_ms` 记录正式识别等待预热或预览结束的时间，`asr_ms` 记录实际识别耗时。
 - **语料存储**：在「语料存储」设置专用私有目录（默认 XDG 数据目录的 `slash-is-all-you-need/corpus`）、挂载点、容量、未审核保留期、数据盘及运行盘的空闲空间保护。初始容量 20 GiB、未审核保留 90 日、数据盘需余 35 GiB、运行盘需余 5 GiB，均可调整为符合本机容量的安全值。显式启用个人语料后才创建目录、保存语音；切换目录时先暂停并等待队列结束。不会回退至未挂载的磁盘、自动复制旧库或改变已确认标签。
 - **端口**：ASR worker 只监听 127.0.0.1，默认 8770。若已有服务，用 `--port 8771`，不要结束他人的进程。
 
@@ -37,9 +39,9 @@ python3 -m venv .venv-asr-hf
 先训练前逐条试听、确认原话。若希望本机模型提供文字建议，可用独立 CLI 生成候选：
 ```bash
 # 默认计划只统计待审核条数，不读录音或发送原文。
-.venv/bin/python -B dictation_prelabel.py --dataset "/path/to/private/corpus" --limit 20
+.venv/bin/python -B src/loud_dictation/dictation_prelabel.py --dataset "/path/to/private/corpus" --limit 20
 # 选已在本机运行的可信原生 llama-server。下列变量须填成你自己的服务。
-.venv/bin/python -B dictation_prelabel.py --dataset "/path/to/private/corpus" \
+.venv/bin/python -B src/loud_dictation/dictation_prelabel.py --dataset "/path/to/private/corpus" \
   --endpoint http://127.0.0.1:8080/v1 --server-pid "$LOCAL_SERVER_PID" --model "$LOCAL_MODEL_ID" \
   --capacity-gib 20 --reserve-gib 35 --limit 20 --execute
 ```
@@ -48,6 +50,6 @@ python3 -m venv .venv-asr-hf
 ## 常见问题
 - **没图标/没麦克风**：检查是否 X11、是否有 PulseAudio 输入源 (`pactl list short sources`)、是否有 `DISPLAY`；先看 `--doctor` 的第一项缺失。
 - **能录音，识别失败**：确认模型是完整的 Hugging Face Qwen3-ASR、ASR 解释器正确；先用 CPU 区分模型问题和 GPU 环境问题。
-- **文字没自动进入输入框**：确认焦点仍在开始听写的窗口；右键历史里复制整段。某些终端/远程桌面拦截 Shift+Insert，可改为手动粘贴。
+- **文字没自动进入输入框**。切换窗口、输入框或敲键后，先试直接粘贴。若应用支持 AT-SPI 且安装了 `gir1.2-atspi-2.0`，能进一步区分同一窗口的不同控件。其他情况可从右键历史复制。某些终端/远程桌面拦截 Shift+Insert，可改为手动粘贴。
 - **快捷键与别的软件打架**：换组合。程序被动观察 X11 键盘状态，不承诺独占系统已有按键。
 - **不想留录音**：新装默认关闭。关闭“个人语料”停止新增；要清理已有样本请在审核页操作。不要因磁盘满而直接删除数据库一部分。
